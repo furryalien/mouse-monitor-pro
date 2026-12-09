@@ -51,9 +51,11 @@ print("=== 1. две сессии в одну секунду не затираю
 os.makedirs(LOGS, exist_ok=True)
 stem = "collision_%d" % int(time.time())
 first = A.unique_path(LOGS, stem, ".csv")
-io.open(first, "w", encoding="utf-8").write("first")
+with io.open(first, "x", encoding="utf-8") as out:
+    out.write("first")
 second = A.unique_path(LOGS, stem, ".csv")
-io.open(second, "w", encoding="utf-8").write("second")
+with io.open(second, "x", encoding="utf-8") as out:
+    out.write("second")
 third = A.unique_path(LOGS, stem, ".csv")
 check("второе имя отличается от первого", first != second,
       os.path.basename(second))

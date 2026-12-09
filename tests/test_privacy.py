@@ -20,6 +20,7 @@ class PrivacyTests(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, {
             "LOCALAPPDATA": str(self.local), "OneDrive": str(self.synced),
         }))
+        stack.enter_context(patch.object(app.shell, "SHGetFolderPath", return_value=str(self.local)))
         self.probe = self.synced / ".write_test"
         self.probe.write_bytes(b"existing user file")
         # Exercise the real session lifecycle, replacing only UI and OS inputs.
@@ -43,7 +44,8 @@ class PrivacyTests(unittest.TestCase):
         app.setup_logging()
         self.panel = app.MainControlPanel(Mock())
         self.panel.export_controls = [Mock(), Mock(), Mock()]
-        self.panel.btn_toggle = self.panel.log_status = Mock()
+        self.panel.btn_toggle = Mock()
+        self.panel.log_status = Mock()
         self.panel.heatmap.screen_w = self.panel.heatmap.screen_h = 40
         self.panel.heatmap.screen_left = self.panel.heatmap.screen_top = 0
 
@@ -82,10 +84,13 @@ class PrivacyTests(unittest.TestCase):
         self.assertFalse(self.local.exists())
 
     def test_unavailable_or_synced_destination_never_falls_back(self):
-        for bad in ("", ".", "C:relative", r"\\server\share", str(self.synced / "docs")):
+        for bad in ("", ".", "C:relative", r"\\server\share", str(self.work / "not-appdata")):
             with self.subTest(local=bad), patch.dict(os.environ, LOCALAPPDATA=bad):
                 with self.assertRaises(OSError):
                     app.export_dir("logs")
+        with patch.dict(os.environ, OneDrive=str(self.local)):
+            with self.assertRaises(OSError):
+                app.export_dir("logs")
         self.assertEqual(list(self.synced.iterdir()), [self.probe])
         self.assertEqual(self.probe.read_bytes(), b"existing user file")
 
@@ -99,3 +104,50 @@ class PrivacyTests(unittest.TestCase):
             self.panel.heatmap.update(10, 10)
             self.panel.stop_session()
         self.assertEqual(path.read_bytes(), b"keep")
+
+    def test_late_callbacks_do_not_cross_sessions(self):
+        self.panel.toggle_tracker()
+        old = dict(app.mouse.Listener.call_args.kwargs)
+        with patch.object(self.panel.listener, "stop", side_effect=OSError("stop failed")), \
+                self.assertLogs(level="ERROR"):
+            self.panel.stop_session()
+        self.panel.toggle_tracker()
+        for name, args in (("on_move", (10, 10)), ("on_click", (10, 10, "Button.left", True)),
+                           ("on_scroll", (10, 10, 0, 1))):
+            self.assertIs(old[name](*args), False)
+        self.assertTrue(self.panel.data_queue.empty())
+        app.mouse.Listener.call_args.kwargs["on_move"](10, 10, False)
+        self.assertEqual(self.panel.data_queue.qsize(), 1)
+
+    def test_failed_start_restores_idle_state(self):
+        self.panel.enable_logging.set(True)
+        app.mouse.Listener.return_value.start.side_effect = RuntimeError("not available")
+        with self.assertLogs(level="WARNING"):
+            self.panel.toggle_tracker()
+        self.assertIsNone(self.panel.listener)
+        self.assertIsNone(self.panel.tracker)
+        self.assertIsNone(self.panel.logger.file)
+        self.panel.log_status.config.assert_called_with(text=self.panel.tr()["listener_failed"])
+
+    def test_csv_write_error_stops_recording_and_is_reported(self):
+        self.panel.enable_logging.set(True)
+        self.panel.toggle_tracker()
+        handle = self.panel.logger.file
+        self.panel.logger.writer = Mock()
+        self.panel.logger.writer.writerow.side_effect = OSError("disk full")
+        with self.assertLogs(level="ERROR"):
+            self.panel.logger.log("Move", "", 0, 0, 0, 0)
+        self.assertTrue(handle.closed)
+        self.assertFalse(self.panel.logger.is_active)
+        self.panel.stop_session()
+        self.panel.log_status.config.assert_called_with(text=self.panel.tr()["log_failed"])
+
+    def test_periodic_drain_yields_and_stop_drains_remainder(self):
+        self.panel.toggle_tracker()
+        for _ in range(300):
+            self.panel.on_scroll(10, 10, 0, 1)
+        self.panel.process_events(limit=256)
+        self.assertEqual(self.panel.data_queue.qsize(), 44)
+        self.panel.stop_session()
+        self.assertTrue(self.panel.data_queue.empty())
+        self.assertEqual(self.panel.total_events, 300)

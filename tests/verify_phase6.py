@@ -364,10 +364,10 @@ after_destroy = []
 _orig_process_events = app.process_events
 
 
-def spy_process_events():
+def spy_process_events(*args, **kwargs):
     if app.shutting_down:
         after_destroy.append("process_events")
-    return _orig_process_events()
+    return _orig_process_events(*args, **kwargs)
 
 
 app.process_events = spy_process_events

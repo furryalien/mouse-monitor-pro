@@ -1,19 +1,11 @@
 @echo off
-:: Проверка наличия Python
-python --version >nul 2>&1
-if %errorlevel% neq 0 (
-    echo Python не найден! Пожалуйста, установите Python и добавьте его в PATH.
-    pause
-    exit /b
+setlocal DisableDelayedExpansion
+if not exist "%~dp0.venv\Scripts\python.exe" (
+    echo Project virtual environment not found. Follow Installation in README.md. 1>&2
+    exit /b 1
 )
-
-:: Попытка запустить приложение через pythonw (без консоли)
-start "" pythonw mouse_info_app.py
-
-:: Если возникла ошибка запуска
-if %errorlevel% neq 0 (
-    echo Ошибка при запуске приложения. 
-    echo Попробуйте запустить через обычный python для отладки:
-    python mouse_info_app.py
-    pause
-)
+pushd "%~dp0" || exit /b 1
+"%~dp0.venv\Scripts\python.exe" -I "%~dp0mouse_info_app.py"
+set "rc=%errorlevel%"
+popd
+exit /b %rc%

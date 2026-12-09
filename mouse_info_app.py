@@ -21,6 +21,9 @@ from pynput import mouse
 import win32api
 import win32con
 import pywintypes
+import win32file
+from win32com.shell import shell, shellcon
+from collections import deque
 
 def data_dir():
     """Resolve the per-user export root without creating or probing files."""
@@ -28,6 +31,13 @@ def data_dir():
     drive, tail = os.path.splitdrive(local)
     if not (len(drive) == 2 and drive[1] == ":" and tail.startswith(("\\", "/"))):
         raise OSError("LOCALAPPDATA must be an absolute local drive path")
+    try:
+        known = shell.SHGetFolderPath(0, shellcon.CSIDL_LOCAL_APPDATA, None, 0)
+    except pywintypes.com_error as error:
+        raise OSError("Windows Local AppData is unavailable") from error
+    if (os.path.normcase(os.path.normpath(local)) != os.path.normcase(known)
+            or win32file.GetDriveType(drive + "\\") != win32file.DRIVE_FIXED):
+        raise OSError("Refusing an unexpected or non-local AppData destination")
     return os.path.join(local, "MouseMonitorPro")
 
 
@@ -681,8 +691,11 @@ def tray_font():
     global _TRAY_FONT
     if _TRAY_FONT is not None:
         return _TRAY_FONT
-    for path in ("arial.ttf", "C:/Windows/Fonts/arial.ttf", "calibri.ttf"):
+    for filename in ("arial.ttf", "calibri.ttf"):
         try:
+            path = os.path.join(win32api.GetWindowsDirectory(), "Fonts", filename)
+            if not os.path.isfile(path):
+                continue
             _TRAY_FONT = ImageFont.truetype(path, 28)
             return _TRAY_FONT
         except OSError:
@@ -781,7 +794,8 @@ TRANSLATIONS = {
         "wheel_few": "Wheel: {} ticks, too few to judge",
         "wheel_unusable": "Wheel: high-resolution, cannot count",
         "log_active": "Log: {}",
-        "log_failed": "CSV not saved (check local app data)",
+        "log_failed": "CSV failed or incomplete (check local app data)",
+        "listener_failed": "Capture stopped: mouse listener unavailable",
         "summary_saved": "Summary saved",
         "summary_failed": "Summary not saved (check local app data)",
         "map_failed": "Map not saved (check local app data)",
@@ -857,7 +871,8 @@ TRANSLATIONS = {
         "wheel_few": "Колесо: тиков {}, мало для оценки",
         "wheel_unusable": "Колесо: высокое разрешение, счёт недоступен",
         "log_active": "Лог: {}",
-        "log_failed": "CSV не сохранён (проверьте LocalAppData)",
+        "log_failed": "Ошибка CSV: файл отсутствует или неполон",
+        "listener_failed": "Захват остановлен: перехват мыши недоступен",
         "summary_saved": "Сводка сохранена",
         "summary_failed": "Сводка не сохранена (проверьте LocalAppData)",
         "map_failed": "Карта не сохранена (проверьте LocalAppData)",
@@ -962,6 +977,7 @@ class SessionLogger:
         self.writer = None
         self.filename = ""
         self.is_active = False
+        self.failed = False
 
     def start(self):
         """Открывает файл сессии. Возвращает имя либо None, если не удалось.
@@ -970,15 +986,18 @@ class SessionLogger:
         кнопки уже ПОСЛЕ создания оверлея, а при console=False traceback
         уходит в никуда -- кнопка просто переставала бы работать.
         """
+        self.failed = False
+        self.filename = ""
         try:
             directory = export_dir("logs")
-            self.filename = unique_path(
+            filename = unique_path(
                 directory,
                 "session_%s" % datetime.now().strftime("%Y%m%d_%H%M%S"), ".csv")
             # Режим 'x', а не 'w': если имя всё же занято -- например, второй
             # копией приложения, стартовавшей в ту же секунду, -- сессия
             # откажет ВИДИМО (ключ log_failed в UI), а не затрёт чужой лог.
-            self.file = open(self.filename, mode='x', newline='', encoding='utf-8')
+            self.file = open(filename, mode='x', newline='', encoding='utf-8')
+            self.filename = filename
             self.writer = csv.writer(self.file)
             # Строка версии формата: по ней старые логи отличаются от новых.
             self.writer.writerow([f"# MouseMonitorPro CSV format v{CSV_FORMAT_VERSION}"])
@@ -986,11 +1005,10 @@ class SessionLogger:
                                   "SpeedChange"])
             self.is_active = True
             return self.filename
-        except OSError:
+        except (OSError, csv.Error):
             logging.exception("не удалось открыть лог сессии %s", self.filename)
-            self.file = None
-            self.writer = None
-            self.is_active = False
+            self.failed = True
+            self.stop()
             return None
 
     def log(self, event_type, flag, x, y, hz, accel):
@@ -1001,18 +1019,20 @@ class SessionLogger:
             try:
                 self.writer.writerow([datetime.now().isoformat(), event_type,
                                       flag, x, y, hz, accel])
-            except Exception:
+            except (OSError, csv.Error, ValueError):
                 logging.exception("не удалось записать строку в лог сессии")
+                self.failed = True
+                self.stop()
 
     def stop(self):
         self.is_active = False
         if self.file:
             try:
-                self.file.flush()
                 self.file.close()
             except (OSError, ValueError):
                 # ValueError -- flush() по уже закрытому объекту (проверено).
                 # OSError -- диск заполнен либо носитель извлечён.
+                self.failed = True
                 logging.exception("не удалось корректно закрыть лог %s", self.filename)
             self.file = None
             self.writer = None
@@ -1154,8 +1174,8 @@ class FloatingTracker(tk.Toplevel):
             self.last_x, self.last_y = 0, 0
         self.last_time = time.perf_counter()
         self.last_velocity = 0
-        self.event_times = []
-        self.click_times = []
+        self.event_times = deque()
+        self.click_times = deque()
         # Метки времени -- только perf_counter(). Часовое время (time.time())
         # на Windows идёт с шагом глобального таймера (от 1 до 15.6 мс в
         # зависимости от постороннего софта) и непригодно для измерения
@@ -1299,7 +1319,7 @@ class FloatingTracker(tk.Toplevel):
         self.event_times.append(now)
         
         # Очистка старых меток выполняется в отдельном цикле для плавности
-        self.hz = len([t for t in self.event_times if now - t < 1.0])
+        self.hz = self.recent_count(self.event_times, now)
         self.update_cps_value(now)
 
         # Ограничиваем частоту обновления расчетов ускорения (не чаще 200Гц)
@@ -1465,10 +1485,16 @@ class FloatingTracker(tk.Toplevel):
             return "WHEEL_REVERSAL"
         return ""
 
+    @staticmethod
+    def recent_count(times, now):
+        while times and now - times[0] >= 1.0:
+            times.popleft()
+        return len(times)
+
     def update_cps_value(self, now):
-        self.click_times = [t for t in self.click_times if now - t < 1.0]
-        self.cps = len(self.click_times)
-        if 'cps' in self.labels:
+        previous = self.cps
+        self.cps = self.recent_count(self.click_times, now)
+        if self.cps != previous and 'cps' in self.labels:
             try:
                 self.labels['cps'].config(text=self.tr()["ov_cps"].format(self.cps))
             except tk.TclError:
@@ -1774,8 +1800,6 @@ class MainControlPanel:
         self.active_seconds = set()      # номера секунд, в которые были события
         self.session_csv = None
         self.session_png = None
-        self.logger.filename = ""
-        self.heatmap.data.clear()
         # Последняя оценка периода репортов и лучшая за сессию. Лучшей
         # считается годная с наибольшим числом интервалов: в сводке нужна не
         # та, что пришлась на момент остановки, а самая обеспеченная данными.
@@ -1783,6 +1807,8 @@ class MainControlPanel:
         self.best_rate = None
         self.rate_checked_at = 0.0
         self.listener = None
+        self.capture_lock = threading.Lock()
+        self.capture_token = None
         self.shutting_down = False
         # Иконка публикуется только полностью собранной; главный поток ждёт
         # этого события, а не проверяет self.icon на None.
@@ -2258,20 +2284,23 @@ class MainControlPanel:
         # дешевле, чем помнить об этом при каждой следующей правке.
         if self.shutting_down:
             return
-        self.process_events()
+        self.process_events(limit=256)
+        if isinstance(self.listener, threading.Thread) and not self.listener.is_alive():
+            self.stop_session()
+            self.log_status.config(text=self.tr()["listener_failed"])
         self.update_live_labels()
         self.root.after(10, self.process_queue_loop)
 
-    def process_events(self):
+    def process_events(self, limit=None):
         """Разбор накопленных событий ввода.
 
         Вызывается и циклом каждые 10 мс, и отдельно при остановке сессии:
         события, уже лежащие в очереди, принадлежат сессии и обязаны попасть
         в лог и теплокарту до их закрытия.
         """
-        t = self.tr()
         try:
-            while True:
+            count = self.data_queue.qsize()
+            for _ in range(count if limit is None else min(count, limit)):
                 item = self.data_queue.get_nowait()
                 etype = item[0]
                 self.total_events += 1
@@ -2285,18 +2314,15 @@ class MainControlPanel:
                     _, x, y, ts = item
                     self.total_moves += 1
                     # Обрабатываем логгер и теплокарту даже если трекера нет (но мониторинг запущен)
-                    if self.logger.is_active:
-                        # Тот же масштаб, что на оверлее: одна величина --
-                        # одно число.
-                        accel = dv_index(self.tracker.current_accel) if self.tracker else 0
-                        self.logger.log("Move", "", x, y, self.current_hz, accel)
                     if self.heatmap.is_active:
                         self.heatmap.update(x, y)
 
                     if self.tracker:
                         self.tracker.update_data(x, y, ts)
                         self.current_hz = self.tracker.hz
-                        self.hz_label.config(text=t["hz_label"].format(self.current_hz))
+                    if self.logger.is_active:
+                        accel = dv_index(self.tracker.current_accel) if self.tracker else 0
+                        self.logger.log("Move", "", x, y, self.current_hz, accel)
                 
                 elif etype == "click":
                     _, x, y, button, pressed, ts = item
@@ -2351,10 +2377,8 @@ class MainControlPanel:
         # Периодическая очистка старых событий (decay)
         if self.tracker:
             now = time.perf_counter()
-            self.tracker.event_times = [ts for ts in self.tracker.event_times if now - ts < 1.0]
-            self.tracker.click_times = [ts for ts in self.tracker.click_times if now - ts < 1.0]
-            self.tracker.hz = len(self.tracker.event_times)
-            self.tracker.cps = len(self.tracker.click_times)
+            self.tracker.hz = self.tracker.recent_count(self.tracker.event_times, now)
+            self.tracker.cps = self.tracker.recent_count(self.tracker.click_times, now)
             # Здесь же гасится и current_hz. Прежде он писался ТОЛЬКО при
             # разборе события движения: событий нет -- значение не меняется,
             # и число на иконке трея замирало навсегда, а колонка Hz после
@@ -2897,13 +2921,27 @@ class MainControlPanel:
         то есть "СТОП" не останавливал мониторинг."""
         if self.listener is not None:
             return
-        self.listener = mouse.Listener(on_move=self.on_mouse_move,
-                                       on_click=self.on_click,
-                                       on_scroll=self.on_scroll)
+        token = object()
+        def for_this_session(callback):
+            def guarded(*args):
+                with self.capture_lock:
+                    if self.capture_token is not token:
+                        return False  # pynput: stop this obsolete listener.
+                    return callback(*args)
+            return guarded
+        self.listener = mouse.Listener(on_move=for_this_session(self.on_mouse_move),
+                                       on_click=for_this_session(self.on_click),
+                                       on_scroll=for_this_session(self.on_scroll))
+        with self.capture_lock:
+            self.capture_token = token
         self.listener.start()
         logging.info("хук мыши установлен")
 
     def stop_listener(self):
+        # Revoke callbacks before draining; a late callback must not reach the
+        # next session, even when backend shutdown fails or finishes later.
+        with self.capture_lock:
+            self.capture_token = None
         if self.listener is None:
             return
         try:
@@ -2952,6 +2990,9 @@ class MainControlPanel:
             self.session_summary_enabled = self.enable_summary.get()
             self.set_export_controls_locked(True)
             self.session_perf0 = time.perf_counter()
+            self.logger.filename = ""
+            self.logger.failed = False
+            self.heatmap.data.clear()
             self.peak_hz = 0
             self.peak_cps = 0
             self.total_events = 0
@@ -2977,7 +3018,13 @@ class MainControlPanel:
 
             # Хук ставится последним: счётчики уже обнулены, и поток хука не
             # может написать в них до сброса.
-            self.start_listener()
+            try:
+                self.start_listener()
+            except (OSError, RuntimeError, ValueError) as error:
+                logging.warning("Mouse listener unavailable: %s", error)
+                self.stop_session()
+                self.log_status.config(text=t["listener_failed"])
+                return
             self.log_status.config(text=" | ".join(status_parts))
             self.btn_toggle.config(text=t["btn_stop"])
         else:
@@ -2996,6 +3043,9 @@ class MainControlPanel:
         status_parts = []
         if self.logger.is_active:
             self.logger.stop()
+        if self.logger.failed:
+            status_parts.append(t["log_failed"])
+        elif self.session_csv:
             status_parts.append(t["log_saved"])
 
         if self.heatmap.is_active:
@@ -3015,6 +3065,7 @@ class MainControlPanel:
             saved = self.write_session_summary()
             status_parts.append(t["summary_saved"] if saved else t["summary_failed"])
         self.session_summary_enabled = False
+        self.heatmap.data.clear()
         self.set_export_controls_locked(False)
         self.session_started = None
         # Оценка периода принадлежит сессии и обязана уйти вместе с ней.

@@ -2,6 +2,7 @@
 import io
 import os
 import sys
+import tempfile
 import time
 import tkinter as tk
 
@@ -154,14 +155,13 @@ check("пик 0 при ненулевых событиях", only(found, "peak e
       str(only(found, "peak event rate is 0")))
 app.total_moves = 0
 
-app.logger.filename = os.path.join(LOGS, "probe_exists.csv")
-io.open(app.logger.filename, "w", encoding="utf-8").write("x")
-app.session_csv = None
-found = app.summary_inconsistencies(health_none, None)
+with tempfile.NamedTemporaryFile(suffix=".csv") as probe:
+    app.logger.filename = probe.name
+    app.session_csv = None
+    found = app.summary_inconsistencies(health_none, None)
 check("csv 'not enabled' при существующем файле",
       only(found, "csv reported as not enabled"),
       str(only(found, "csv reported as not enabled")))
-os.remove(app.logger.filename)
 app.logger.filename = ""
 
 app.heatmap.data = {(1, 1): 5}

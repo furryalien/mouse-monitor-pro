@@ -218,9 +218,9 @@ _lg, _hm = app.logger.stop, app.heatmap.save
 _sm = app.write_session_summary
 _td = A.FloatingTracker.destroy
 app.stop_listener = lambda: (order.append("1.хук"), _ls())[1]
-app.process_events = lambda: (order.append("2.очередь")
+app.process_events = lambda **kw: (order.append("2.очередь")
                               if not order or order[-1] != "2.очередь" else None,
-                              _pe())[1]
+                              _pe(**kw))[1]
 app.logger.stop = lambda: (order.append("3.лог"), _lg())[1]
 app.heatmap.save = lambda: (order.append("4.PNG"), _hm())[1]
 app.write_session_summary = lambda: (order.append("5.сводка"), _sm())[1]

@@ -18,6 +18,7 @@ heatmap, summary, or diagnostic log. Choose exports **before** starting a sessio
 
 Each export is off by default. Exports stay on disk until you delete them.
 The app no longer tries the EXE folder or current directory if saving fails.
+It checks the Windows Local AppData known folder and requires a fixed drive.
 It refuses redirected export directories and known OneDrive roots; keep the
 Windows profile private. It does not relocate or delete older versions' files.
 Check the old EXE/script folder (and synced copies) if you previously ran v3.1.
@@ -105,9 +106,8 @@ A high-performance Windows utility designed for gamers, developers, and hardware
 
 ### Anti-cheat
 
-Moved to the top of this file — see [Do not run it while playing a game with kernel
-anti-cheat](#2-do-not-run-it-while-playing-a-game-with-kernel-anti-cheat). It belongs
-before the download link, not in a notes section.
+The monitor uses a desktop-wide mouse hook. Stop it before running games or
+other software that prohibits input hooks; do not bypass those controls.
 
 ### Antivirus
 
@@ -126,10 +126,16 @@ Do not bypass SmartScreen or endpoint controls. Use an approved build.
 For an approved source checkout on Windows x64, use a clean virtual environment:
 
 ```powershell
-py -3.14 -m venv .venv
+py -3.12 -I -m venv .venv
 .\.venv\Scripts\python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
-.\.venv\Scripts\python mouse_info_app.py
+.\run_tracker.bat
 ```
+
+The launcher uses this checkout's virtual environment in Python isolated mode;
+it does not install anything or fall back to a global interpreter. For the
+hook-free regression tests, run `.\.venv\Scripts\python tests\run_all.py`.
+Only use `--interactive` or the standalone hardware probes on a dedicated test
+desktop: they can capture real input or move the pointer.
 
 For a local **unsigned** build, install `requirements-build.txt` in the clean
 environment instead and run `.\.venv\Scripts\python -m PyInstaller MouseMonitorPro.spec`.

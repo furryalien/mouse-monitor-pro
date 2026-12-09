@@ -1,6 +1,6 @@
 """Прогоняет все регрессионные стенды и печатает сводку.
 
-    python tests/run_all.py
+    python tests/run_all.py --interactive
 
 Стенды создают окна Tk и на короткое время ставят настоящий хук мыши
 (verify_phase3 и verify_phase4), поэтому прогон не бесшумный: на секунду
@@ -28,6 +28,12 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+
+if sys.argv[1:] != ["--interactive"]:
+    if sys.argv[1:]:
+        sys.exit("Usage: run_all.py [--interactive]")
+    sys.exit(subprocess.call([sys.executable, "-m", "unittest", "discover", "-s",
+                              "tests", "-p", "test_*.py", "-v"], cwd=ROOT))
 
 SUITES = [
     ("Фаза 1  -- DPI, масштаб, шкала времени", "verify_phase1.py"),
