@@ -1095,7 +1095,7 @@ class MouseHardware:
 
 class FloatingTracker(tk.Toplevel):
     def __init__(self, parent_panel, skin_config, show_config, alpha=0.8,
-                 click_through=False, position_mode="cursor"):
+                 click_through=True, position_mode="cursor"):
         super().__init__(parent_panel.root)
         self.parent_panel = parent_panel
         self.config_data = skin_config
@@ -1106,7 +1106,9 @@ class FloatingTracker(tk.Toplevel):
         self.attributes("-alpha", alpha)
         self.configure(bg=self.config_data["bg"])
 
-        self.set_click_through(click_through)
+        self.click_through = click_through
+        # Tk sets the wrapper HWND styles when it maps the toplevel.
+        self.bind("<Map>", self._on_overlay_mapped, add="+")
         
         self.font_style = ("Consolas", 9, "bold")
         self.labels = {}
@@ -1285,6 +1287,10 @@ class FloatingTracker(tk.Toplevel):
         if 'cps' in self.labels: self.labels['cps'].config(fg=self.config_data["cps_fg"], bg=self.config_data["bg"])
         if 'faults' in self.labels: self.labels['faults'].config(bg=self.config_data["bg"])
 
+    def _on_overlay_mapped(self, event):
+        if event.widget is self:
+            self.set_click_through(self.click_through)
+
     def set_click_through(self, enabled):
         """Режим "сквозь окно" снимается так же, как ставится.
 
@@ -1292,9 +1298,14 @@ class FloatingTracker(tk.Toplevel):
         переключение флажка при запущенной сессии не делало ничего.
         WS_EX_LAYERED не снимаем: на нём держится прозрачность.
         """
+        self.click_through = enabled
+        if not self.winfo_ismapped():
+            return
         try:
             hwnd = win32gui.GetParent(self.winfo_id())
             style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            # This is a display-only HUD; the control panel remains activatable.
+            style |= win32con.WS_EX_NOACTIVATE
             if enabled:
                 style |= win32con.WS_EX_TRANSPARENT | win32con.WS_EX_LAYERED
             else:
@@ -1836,7 +1847,7 @@ class MainControlPanel:
         self.enable_summary = tk.BooleanVar(value=False)
         self.session_summary_enabled = False
         self.overlay_alpha = tk.DoubleVar(value=0.8)
-        self.click_through = tk.BooleanVar(value=False)
+        self.click_through = tk.BooleanVar(value=True)
         self.skin_var = tk.StringVar(value="Dark (Default)")
         # Режим положения хранится внутренним ключом; в OptionMenu лежит
         # локализованная подпись, поэтому переменная и ключ раздельны.

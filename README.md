@@ -131,8 +131,12 @@ py -3.12 -I -m venv .venv
 .\run_tracker.bat
 ```
 
-The launcher uses this checkout's virtual environment in Python isolated mode;
-it does not install anything or fall back to a global interpreter. For the
+The launcher starts the GUI independently of the terminal and returns the prompt.
+The overlay is click-through by default; clicks go to the app underneath without
+giving the overlay keyboard focus. To see startup errors, use
+`.\run_tracker.bat --console` (this mode stays attached to the terminal).
+Both modes use this checkout's virtual environment in Python isolated mode;
+neither installs anything or falls back to a global interpreter. For the
 hook-free regression tests, run `.\.venv\Scripts\python tests\run_all.py`.
 Only use `--interactive` or the standalone hardware probes on a dedicated test
 desktop: they can capture real input or move the pointer.

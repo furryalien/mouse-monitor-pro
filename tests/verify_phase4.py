@@ -216,11 +216,13 @@ print()
 print("=== 7. прозрачность и click-through на лету ===")
 t = tracker()
 t.update()
+hwnd = win32gui.GetParent(t.winfo_id())
+check("mapped overlay does not activate",
+      bool(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_NOACTIVATE))
 t.set_alpha(0.35)
 t.update()
 check("alpha применилась", abs(float(t.attributes("-alpha")) - 0.35) < 0.01,
       str(t.attributes("-alpha")))
-hwnd = win32gui.GetParent(t.winfo_id())
 t.set_click_through(True)
 style_on = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
 t.set_click_through(False)
@@ -230,6 +232,8 @@ check("click-through ВЫключается", not (style_off & win32con.WS_EX_TR
       "exstyle %s -> %s" % (hex(style_on), hex(style_off)))
 check("WS_EX_LAYERED сохранён (на нём прозрачность)",
       bool(style_off & win32con.WS_EX_LAYERED))
+check("overlay never activates in either click-through mode",
+      bool(style_on & style_off & win32con.WS_EX_NOACTIVATE))
 t.destroy()
 
 print()
