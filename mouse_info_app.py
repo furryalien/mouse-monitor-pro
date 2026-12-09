@@ -1174,10 +1174,14 @@ TRANSLATIONS = {
         # относительная и без единиц: иначе шкала читается как измерение.
         "graph_hz_title": "Cursor events, per second",
         "graph_dv_title": "dV, relative index (no units)",
+        "graph_stall_title": "Cursor Hz · 250 ms bars",
+        "graph_stall_on": "▼ Suspected stalls",
+        "graph_stall_off": "Stall detection off",
+        "graph_stall_latest": "Latest: {} ms",
         "graph_no_data": "no data",
         "graph_sec": "s",
         "graph_hint_off": "Graphs: hidden, stretch the window to the right",
-        "graph_hint_on": "Graphs: cursor event rate and dV, on the right",
+        "graph_hint_on": "Graphs: cursor rate, dV, and Hz with stalls",
         "tray_expand": "Expand",
         "tray_exit": "Exit",
         # Подписи на оверлее. Формат внутри строки: оверлей узкий (px(115)),
@@ -1256,10 +1260,14 @@ TRANSLATIONS = {
         "tray_tip": "Mouse Monitor v{}",
         "graph_hz_title": "События курсора, в секунду",
         "graph_dv_title": "dV, относительный индекс (без единиц)",
+        "graph_stall_title": "Частота курсора · столбцы по 250 мс",
+        "graph_stall_on": "▼ Возможные задержки",
+        "graph_stall_off": "Поиск задержек выключен",
+        "graph_stall_latest": "Последняя: {} мс",
         "graph_no_data": "нет данных",
         "graph_sec": "с",
         "graph_hint_off": "Графики: скрыты, растяните окно вправо",
-        "graph_hint_on": "Графики: частота событий курсора и dV, справа",
+        "graph_hint_on": "Графики: частота, dV и отметки задержек",
         "tray_expand": "Развернуть",
         "tray_exit": "Выход",
         "ov_pos": "XY: {}, {}",
@@ -2123,8 +2131,10 @@ class LiveGraph:
         if not real:
             self.canvas.coords(self.item_empty, (left + right) // 2,
                                (top + bottom) // 2)
-        self.draw_runs(self.build_runs(values, left, right, top, bottom,
-                                       ceiling))
+        self.draw_values(values, left, right, top, bottom, ceiling)
+
+    def draw_values(self, values, left, right, top, bottom, ceiling):
+        self.draw_runs(self.build_runs(values, left, right, top, bottom, ceiling))
 
     def place_axes(self, left, right, top, bottom, labels):
         """Оси, сетка и подписи. Зовётся только когда раскладка изменилась."""
@@ -2190,6 +2200,72 @@ class LiveGraph:
             self.canvas.itemconfigure(item, state="normal")
         for item in self.runs[len(runs):]:
             self.canvas.itemconfigure(item, state="hidden")
+
+
+class StallHzGraph(LiveGraph):
+    BIN_SECONDS = 0.25
+    BIN_COUNT = int(GRAPH_WINDOW_S / BIN_SECONDS)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.bars = [self.canvas.create_rectangle(0, 0, 0, 0, fill=self.color,
+                                                  outline="", state="hidden")
+                     for _ in range(self.BIN_COUNT)]
+        self.markers = []
+        self.legend = ttk.Label(parent, anchor="w", foreground="#9c3327",
+                                wraplength=px(GRAPH_MIN_WIDTH - 8))
+        self.legend_text = None
+
+    @classmethod
+    def bin_values(cls, samples, now):
+        start = now - GRAPH_WINDOW_S
+        sums = [0] * cls.BIN_COUNT
+        counts = [0] * cls.BIN_COUNT
+        for ts, hz in samples:
+            if hz is not None and start <= ts <= now:
+                i = min(cls.BIN_COUNT - 1, int((ts - start) / cls.BIN_SECONDS))
+                sums[i] += hz
+                counts[i] += 1
+        return [s / n if n else None for s, n in zip(sums, counts)]
+
+    def draw_values(self, values, left, right, top, bottom, ceiling):
+        width = (right - left) / self.BIN_COUNT
+        for i, (bar, value) in enumerate(zip(self.bars, values)):
+            if value is None:
+                self.canvas.itemconfigure(bar, state="hidden")
+                continue
+            x = left + i * width
+            # A measured zero gets a baseline tick; no sample gets no bar.
+            height = max(1, (bottom - top) * value / ceiling)
+            self.canvas.coords(bar, x, bottom - height, x + max(1, width - 1), bottom)
+            self.canvas.itemconfigure(bar, state="normal")
+
+    def render_recent(self, samples, incidents, now, watching, texts):
+        self.render(self.bin_values(samples, now))
+        if self.plot_box is None:
+            return
+        left, right, top, bottom, _ = self.plot_box
+        start = now - GRAPH_WINDOW_S
+        visible = [(ts, ms) for ts, ms in incidents if start <= ts <= now]
+        for i, (ts, _) in enumerate(visible):
+            if i == len(self.markers):
+                self.markers.append((self.canvas.create_line(0, 0, 0, 0, dash=(3, 2), fill="#b42d20"),
+                                     self.canvas.create_polygon(0, 0, 0, 0, 0, 0, fill="#b42d20")))
+            line, flag = self.markers[i]
+            x = left + (right - left) * (ts - start) / GRAPH_WINDOW_S
+            self.canvas.coords(line, x, top, x, bottom)
+            self.canvas.coords(flag, x - px(4), top, x + px(4), top, x, top + px(6))
+            for item in (line, flag):
+                self.canvas.itemconfigure(item, state="normal")
+        for pair in self.markers[len(visible):]:
+            for item in pair:
+                self.canvas.itemconfigure(item, state="hidden")
+        legend = texts["graph_stall_on" if watching else "graph_stall_off"]
+        if visible:
+            legend += " · " + texts["graph_stall_latest"].format(visible[-1][1])
+        if legend != self.legend_text:
+            self.legend.configure(text=legend)
+            self.legend_text = legend
 
 
 class MainControlPanel:
@@ -2291,6 +2367,9 @@ class MainControlPanel:
         # начинать с нуля. Память фиксированная -- см. RingSeries.
         self.hz_series = RingSeries(GRAPH_SLOTS)
         self.dv_series = RingSeries(GRAPH_SLOTS)
+        self.hz_history = deque(maxlen=GRAPH_SLOTS)
+        self.stall_markers = deque(maxlen=StallDetector.LIMIT)
+        self.stall_graph_next = 0.0
         self.graph_sampled_at = 0.0
         self.graphs_visible = False
 
@@ -2319,7 +2398,10 @@ class MainControlPanel:
                                   color="#b2541f")
         self.hz_graph.canvas.pack(fill="both", expand=True,
                                   pady=(0, px(GRAPH_GAP)))
-        self.dv_graph.canvas.pack(fill="both", expand=True)
+        self.dv_graph.canvas.pack(fill="both", expand=True, pady=(0, px(GRAPH_GAP)))
+        self.stall_graph = StallHzGraph(self.graph_frame)
+        self.stall_graph.canvas.pack(fill="both", expand=True)
+        self.stall_graph.legend.pack(fill="x")
         root.bind("<Configure>", self.on_root_configure)
         
         # Данные о железе читаются ОДИН раз. WMI-запрос занимает ~150 мс и
@@ -2517,6 +2599,7 @@ class MainControlPanel:
                                t["graph_sec"])
         self.dv_graph.set_text(t["graph_dv_title"], t["graph_no_data"],
                                t["graph_sec"])
+        self.stall_graph.set_text(t["graph_stall_title"], t["graph_no_data"], t["graph_sec"])
 
         self.fit_window()
 
@@ -2605,13 +2688,19 @@ class MainControlPanel:
         if now - self.graph_sampled_at < GRAPH_SAMPLE_MS / 1000.0:
             return
         self.graph_sampled_at = now
-        self.hz_series.push(self.live_hz())
+        hz = self.live_hz()
+        self.hz_series.push(hz)
+        self.hz_history.append((now, hz))
         self.dv_series.push(self.live_dv())
         if not self.graphs_visible:
             return
         try:
             self.hz_graph.render(self.hz_series.values())
             self.dv_graph.render(self.dv_series.values())
+            if now >= self.stall_graph_next:
+                self.stall_graph.render_recent(self.hz_history, self.stall_markers, now,
+                                             self.stalls is not None, self.tr())
+                self.stall_graph_next = now + StallHzGraph.BIN_SECONDS
         except tk.TclError:
             pass        # окно уничтожено между тиками
 
@@ -2843,6 +2932,7 @@ class MainControlPanel:
             snapshot["app_version"] = APP_VERSION
             duration = max(s["duration_ms"] for s in snapshot["evidence"])
             event_time = self.stalls.start + snapshot["session_offset_ms"] / 1000
+            self.stall_markers.append((event_time, duration))
             snapshot["session_offset_ms"] = round((event_time - self.session_perf0) * 1000, 1)
             future = self.stall_writer.submit(save_stall, snapshot, self.stall_performance, event_time)
             self.stall_writes.append((future, duration))

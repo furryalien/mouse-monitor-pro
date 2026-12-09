@@ -32,7 +32,7 @@ class PrivacyTests(unittest.TestCase):
             ctor = getattr(app.tk, name)
             stack.enter_context(patch.object(app.tk, name,
                                              lambda ctor=ctor, **kw: ctor(interp, **kw)))
-        for obj, name in ((app, "MouseHardware"), (app, "LiveGraph"),
+        for obj, name in ((app, "MouseHardware"), (app, "LiveGraph"), (app, "StallHzGraph"),
                           (app.ttk, "Frame"), (app.threading, "Thread"),
                           (app.HeatmapManager, "refresh_screen_metrics"),
                           (app.MainControlPanel, "setup_ui"),
@@ -207,6 +207,10 @@ class PrivacyTests(unittest.TestCase):
         self.assertFalse(record["post_window_complete"])
         self.assertEqual(record["timing_bins"][0]["events"], 1)
         self.assertEqual(p.stalls_saved, 1)
+        self.assertEqual(len(p.stall_markers), 1)
+        at, duration = p.stall_markers[0]
+        self.assertAlmostEqual((at - p.session_perf0) * 1000, record["session_offset_ms"], places=1)
+        self.assertEqual(duration, 120)
         self.assertFalse(any(k in record["timing_bins"][0] for k in ("x", "y", "button")))
 
     def test_live_stall_opt_in_and_threshold_do_not_restart_monitor(self):
@@ -252,6 +256,27 @@ class PrivacyTests(unittest.TestCase):
             send()
             tick.assert_not_called()
             p.stop_session()
+
+
+class StallGraphTests(unittest.TestCase):
+    def test_histogram_uses_wall_time_and_distinguishes_zero_from_no_reading(self):
+        values = app.StallHzGraph.bin_values([(4.99, 8000), (5, 0), (5.26, None),
+                                              (19.85, 100), (20, 200)], now=20)
+        self.assertEqual(values[0], 0)
+        self.assertEqual(values[-1], 150)
+        self.assertTrue(all(v is None for v in values[1:-1]))
+
+    def test_flags_use_trigger_time_and_expire(self):
+        graph = Mock(markers=[], plot_box=(10, 310, 20, 180, 100))
+        graph.canvas.create_line.return_value = 10
+        graph.canvas.create_polygon.return_value = 11
+        args = (graph, [], [(4.9, 90), (12.5, 120)])
+        app.StallHzGraph.render_recent(*args, 20, True, app.TRANSLATIONS["English"])
+        graph.canvas.coords.assert_any_call(10, 160, 20, 160, 180)
+        self.assertIn("120 ms", graph.legend_text)
+        app.StallHzGraph.render_recent(*args, 28, False, app.TRANSLATIONS["English"])
+        graph.canvas.itemconfigure.assert_any_call(10, state="hidden")
+        self.assertNotIn("120 ms", graph.legend_text)
 
 
 class PerformanceTests(unittest.TestCase):

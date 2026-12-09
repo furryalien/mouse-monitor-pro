@@ -95,6 +95,11 @@ not establish which process caused a stall.
   dependency. They appear in the free space on the right **only when there is room for
   them** — below that width there are no graphs and no reserved empty area — and a line
   in the panel says so, because the window opens at its minimum size.
+- The third side-panel chart shows the last 15 seconds of cursor Hz as bars.
+  Each bar averages the live Hz readings in a 250 ms interval; blank means no
+  reading, not zero Hz. With **Save stalls + process usage** enabled, red
+  triangles and dashed lines mark suspected stalls at the trigger time. The
+  legend shows the duration of the most recent marked stall in milliseconds.
 - An optional plain-text session summary written on stop: totals, peak rates,
   fault episodes, wheel health, pointer settings, and the report-period estimate with
   its full harmonic ladder and the conditions it was measured under. It opens with the
