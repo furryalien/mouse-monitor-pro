@@ -72,6 +72,20 @@ not establish which process caused a stall.
   inaccessible process may have `null` rates. Missing data is not zero, and
   the original input incident is still saved if performance data is unavailable.
 
+### View and triage a recording
+
+From this checkout, run `py -3 stall_viewer.py "C:\path\to\stall_recording.json"`.
+The standalone viewer uses only Python's standard library. It opens an offline
+HTML report next to the JSON, without changing the original or starting the
+monitor. The chart separates Windows delivery from the monitor's queue and
+marks the trigger at 0 ms. The resource section shows each sample's offset,
+averaging window, system counters and selected processes. High CPU is a lead,
+not a root-cause verdict.
+
+Use `--summary` for text-only triage without creating a file or `--no-open` to
+generate a report without launching the browser. Reports contain process names
+and PIDs, just like the source snapshot. Existing reports are never overwritten.
+
 ## Features
 
 - **Taskbar button (default):** press **Start**, then minimize the control panel.

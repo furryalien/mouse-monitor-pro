@@ -25,6 +25,7 @@ logs/
 heatmaps/
 stalls/
 stall_*.json
+stall_*-report*.html
 *.csv
 *_summary.txt
 *.log
