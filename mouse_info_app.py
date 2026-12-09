@@ -16,7 +16,7 @@ import csv
 import os
 import win32gui
 from datetime import datetime
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 from pynput import mouse
 import win32api
 import win32con
@@ -368,7 +368,7 @@ def tray_tip(lang):
 
 # Режимы положения оверлея. Ключи внутренние и от языка не зависят;
 # подписи берутся из словаря локализации по "pos_" + ключ.
-POSITION_MODES = ("cursor", "top_left", "top_center", "top_right")
+POSITION_MODES = ("taskbar", "cursor", "top_left", "top_center", "top_right")
 
 # Пороги детекции дребезга. ЭТО ЭВРИСТИКА, НЕ КАЛИБРОВКА: мыши с реальным
 # дребезгом для снятия данных не было, значения выведены из механики, а не
@@ -802,7 +802,8 @@ TRANSLATIONS = {
         "click_through": "Click-through mode",
         "transparency": "Transparency:",
         "skin_choice": "SELECT SKIN:",
-        "pos_choice": "OVERLAY POSITION:",
+        "pos_choice": "Display location",
+        "pos_taskbar": "Taskbar button",
         "pos_cursor": "Follow cursor",
         "pos_top_left": "Top left",
         "pos_top_center": "Top center",
@@ -881,7 +882,8 @@ TRANSLATIONS = {
         "click_through": "Click-through (сквозь окно)",
         "transparency": "Прозрачность:",
         "skin_choice": "ВЫБОР СКИНА:",
-        "pos_choice": "ПОЛОЖЕНИЕ OVERLAY:",
+        "pos_choice": "Расположение индикатора",
+        "pos_taskbar": "Кнопка на панели задач",
         "pos_cursor": "За курсором",
         "pos_top_left": "Сверху слева",
         "pos_top_center": "Сверху по центру",
@@ -1132,6 +1134,8 @@ class FloatingTracker(tk.Toplevel):
     def __init__(self, parent_panel, skin_config, show_config, alpha=0.8,
                  click_through=True, position_mode="cursor"):
         super().__init__(parent_panel.root)
+        if position_mode == "taskbar":
+            self.withdraw()  # Keep session counters, but never map the HUD.
         self.parent_panel = parent_panel
         self.config_data = skin_config
         self.show_config = show_config # Словарь с флагами видимости
@@ -1277,10 +1281,18 @@ class FloatingTracker(tk.Toplevel):
         self.geometry(f"+{int(x)}+{int(y)}")
 
     def set_position_mode(self, mode):
-        """Смена режима на лету, при запущенной сессии."""
+        was_hidden = self.position_mode == "taskbar"
         self.position_mode = mode
         self.pinned_area = None
-        self.apply_position(force=True)
+        if mode == "taskbar":
+            self.withdraw()
+        else:
+            if self.follow_cursor:
+                self.move_to(self.last_x + self.offset, self.last_y + self.offset)
+            else:
+                self.apply_position(force=True)
+            if was_hidden:
+                self.deiconify()
 
     def pinned_coords(self, area):
         left, top, right, _bottom = area
@@ -1305,7 +1317,7 @@ class FloatingTracker(tk.Toplevel):
         Проверка "курсор всё ещё на том же мониторе" -- чистая арифметика по
         закэшированному прямоугольнику, без обращений к Win32.
         """
-        if self.follow_cursor:
+        if self.position_mode == "taskbar" or self.follow_cursor:
             return
         if not force and self.pinned_area is not None:
             left, top, right, bottom = self.pinned_area
@@ -1354,6 +1366,8 @@ class FloatingTracker(tk.Toplevel):
             logging.exception("не удалось изменить режим click-through")
 
     def update_input_notice(self, key, now):
+        if self.position_mode == "taskbar":
+            return
         if not key:
             if self.notice_text is not None:
                 self.notice_label.place_forget()
@@ -1895,6 +1909,8 @@ class MainControlPanel:
         self.icon_ready = threading.Event()
         # Значение, отрисованное на иконке в трее. Иконка создаётся с нулём.
         self.tray_icon_value = 0
+        self.taskbar_icon_value = None
+        self.taskbar_title = None
         # Подсказка трея. Показание периода репортов живёт здесь: в окне для
         # него места нет (замерено -- строке нужно 28 физ. при запасе 17), а
         # подсказка не стоит ни пикселя. Основной вывод -- в сводке сессии.
@@ -1920,7 +1936,7 @@ class MainControlPanel:
         self.skin_var = tk.StringVar(value="Dark (Default)")
         # Режим положения хранится внутренним ключом; в OptionMenu лежит
         # локализованная подпись, поэтому переменная и ключ раздельны.
-        self.position_mode = "cursor"
+        self.position_mode = "taskbar"
         self.position_var = tk.StringVar()
 
         # Геометрия окна задаётся один раз, при первой сборке интерфейса;
@@ -1993,10 +2009,7 @@ class MainControlPanel:
         # Заголовок окна пересобирается вместе с интерфейсом: иначе после
         # смены языка он остался бы на прежнем -- ровно тот обрыв цепочки,
         # из-за которого замирали строки панели.
-        try:
-            self.root.title(window_title(self.current_lang))
-        except tk.TclError:
-            pass
+        self.update_taskbar()
 
         # Обновляем меню трея если оно уже создано. Присвоения .menu мало:
         # без update_menu() pystray не перестраивает уже показанное меню.
@@ -2348,10 +2361,19 @@ class MainControlPanel:
         """Смена положения применяется на лету, как смена скина."""
         for mode, label in position_labels.items():
             if label == chosen_label:
-                self.position_mode = mode
+                self.set_display_location(mode)
                 break
+
+    def set_display_location(self, mode):
+        if mode not in POSITION_MODES:
+            raise ValueError("Unknown display location: %s" % mode)
+        self.position_mode = mode
+        self.position_var.set(self.tr()["pos_" + mode])
         if self.tracker is not None:
-            self.tracker.set_position_mode(self.position_mode)
+            self.tracker.set_position_mode(mode)
+        self.update_taskbar()
+        if self.icon_ready.is_set():
+            self.icon.update_menu()
 
     def process_queue_loop(self):
         """Периодический цикл главного потока."""
@@ -3051,7 +3073,7 @@ class MainControlPanel:
                 'cps': self.show_cps.get(),
                 'faults': self.show_faults.get()
             }
-            if not (any(show_config.values()) or self.enable_logging.get()
+            if not (self.position_mode == "taskbar" or any(show_config.values()) or self.enable_logging.get()
                     or self.enable_heatmap.get() or self.enable_summary.get()):
                 return
                 
@@ -3199,8 +3221,14 @@ class MainControlPanel:
         """Меню трея. Пункты НЕ трогают Tk: они лишь ставят команду в очередь
         главного потока."""
         t = self.tr()
+        def location_item(mode):
+            return pystray.MenuItem(
+                t["pos_" + mode],
+                lambda icon, item: self.command_queue.put(lambda: self.set_display_location(mode)),
+                checked=lambda item: self.position_mode == mode, radio=True)
         return pystray.Menu(
             pystray.MenuItem(t["tray_expand"], self.request_expand),
+            pystray.MenuItem(t["pos_choice"], pystray.Menu(*(location_item(m) for m in POSITION_MODES))),
             pystray.MenuItem(t["tray_exit"], self.request_shutdown),
         )
 
@@ -3225,9 +3253,41 @@ class MainControlPanel:
         except Exception:
             logging.exception("поток иконки в трее завершился аварийно")
 
+    def update_taskbar(self):
+        """Use the control panel's native taskbar button, even when minimized."""
+        title = window_title(self.current_lang)
+        value = "Hz"
+        tracker = self.tracker
+        if self.position_mode == "taskbar" and tracker is not None:
+            if self.input_notice:
+                value = "--"
+                title = self.tr()[self.input_notice] + " | " + title
+            else:
+                value = str(tracker.hz)
+                parts = [value + " Hz"]
+                opts, t = tracker.show_config, self.tr()
+                if opts["cps"]:
+                    parts.append(t["ov_cps"].format(tracker.cps))
+                if opts["accel"]:
+                    parts.append(t["ov_accel"].format(dv_index(tracker.current_accel)).strip())
+                if opts["faults"]:
+                    parts.append(t["ov_faults"].format(tracker.fault_counts["left"],
+                                                       tracker.fault_counts["right"]))
+                if opts["pos"]:
+                    parts.append(t["ov_pos"].format(tracker.last_x, tracker.last_y))
+                title = " | ".join([*parts, title])
+        if title != self.taskbar_title:
+            self.root.title(title)
+            self.taskbar_title = title
+        if value != self.taskbar_icon_value:
+            image = ImageTk.PhotoImage(self.create_dynamic_icon(value), master=self.root)
+            self.root.iconphoto(False, image)
+            self.taskbar_icon_value = value
+
     def update_tray_loop(self):
         if self.shutting_down:
             return
+        self.update_taskbar()
         # Перерисовываем ТОЛЬКО при изменившемся значении. pystray на каждое
         # присвоение .icon сериализует картинку во временный ICO-файл на диске
         # (_assert_icon_handle -> serialized_image); при неизменном показании
@@ -3301,6 +3361,7 @@ class MainControlPanel:
 
 if __name__ == "__main__":
     setup_logging()
+    shell.SetCurrentProcessExplicitAppUserModelID("MouseMonitorPro.Desktop")
 
     awareness, method = enable_dpi_awareness()
     root = tk.Tk()

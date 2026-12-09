@@ -26,7 +26,14 @@ The app does not install a driver or require administrator privileges.
 
 ## Features
 
-- Floating overlay: coordinates, cursor-speed-change index, cursor event rate, CPS,
+- **Taskbar button (default):** press **Start**, then minimize the control panel.
+  The button icon shows live Hz (or `--` when unavailable); its label shows the
+  selected readouts when Windows taskbar labels are enabled. Drag the button
+  toward the notification area to place it where you prefer. Windows controls
+  its exact position; the app does not insert a toolbar beside the clock.
+- Choose **Display location** in the panel or the tray icon's right-click menu to
+  switch to a floating overlay without restarting monitoring.
+- Optional floating overlay: coordinates, cursor-speed-change index, cursor event rate, CPS,
   button-fault counters. Position follows the cursor or pins to the top of the monitor
   the cursor is on (left / centre / right).
 - Skin, transparency, click-through and overlay position all apply live, without

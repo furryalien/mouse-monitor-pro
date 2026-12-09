@@ -152,6 +152,28 @@ class PrivacyTests(unittest.TestCase):
         self.assertTrue(self.panel.data_queue.empty())
         self.assertEqual(self.panel.total_events, 300)
 
+    def test_taskbar_default_and_live_switch_preserve_session(self):
+        self.panel.toggle_tracker()
+        tracker = self.panel.tracker
+        self.assertEqual(app.FloatingTracker.call_args.kwargs["position_mode"], "taskbar")
+        tracker.hz = 125
+        tracker.show_config = dict.fromkeys(("cps", "accel", "faults", "pos"), False)
+        with patch.object(app.ImageTk, "PhotoImage"):
+            self.panel.update_taskbar()
+            self.assertTrue(self.panel.taskbar_title.startswith("125 Hz"))
+            self.panel.root.iconphoto.assert_called_once()
+            self.panel.input_notice = "input_elevated"
+            self.panel.update_taskbar()
+            self.assertEqual(self.panel.taskbar_icon_value, "--")
+            self.assertNotIn("125 Hz", self.panel.taskbar_title)
+            self.panel.set_display_location("cursor")
+            tracker.set_position_mode.assert_called_with("cursor")
+            self.assertEqual(self.panel.taskbar_title, app.window_title("English"))
+            self.panel.set_display_location("taskbar")
+            tracker.set_position_mode.assert_called_with("taskbar")
+        self.assertIs(self.panel.tracker, tracker)
+        app.mouse.Listener.assert_called_once()
+
 
 class ForegroundCoverageTests(unittest.TestCase):
     def test_integrity_check_distinguishes_higher_equal_and_unknown(self):
