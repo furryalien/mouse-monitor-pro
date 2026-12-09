@@ -22,6 +22,8 @@ import win32api
 import win32con
 import pywintypes
 import win32file
+import win32process
+import win32security
 from win32com.shell import shell, shellcon
 from collections import deque
 
@@ -153,6 +155,35 @@ def setup_logging():
     """Diagnostics go to the attached console only, never to an application file."""
     handler = logging.StreamHandler() if sys.stderr is not None else logging.NullHandler()
     logging.basicConfig(handlers=[handler], level=logging.WARNING)
+
+
+def process_integrity(process):
+    token = win32security.OpenProcessToken(process, win32con.TOKEN_QUERY)
+    try:
+        sid, _ = win32security.GetTokenInformation(token, win32security.TokenIntegrityLevel)
+        return sid.GetSubAuthority(sid.GetSubAuthorityCount() - 1)
+    finally:
+        token.Close()
+
+
+def foreground_input_notice(own_level):
+    """Check hook coverage without reading window contents or retaining process IDs."""
+    if own_level is None:
+        return "input_unknown"
+    try:
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return "input_unknown"
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if pid == os.getpid():
+            return None
+        process = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        try:
+            return "input_elevated" if process_integrity(process) > own_level else None
+        finally:
+            process.Close()
+    except pywintypes.error:
+        return "input_unknown"
 
 
 # Очередь событий ограничена. Продюсер -- поток низкоуровневого хука, до
@@ -796,6 +827,8 @@ TRANSLATIONS = {
         "log_active": "Log: {}",
         "log_failed": "CSV failed or incomplete (check local app data)",
         "listener_failed": "Capture stopped: mouse listener unavailable",
+        "input_elevated": "Elevated: no Hz",
+        "input_unknown": "Hz unavailable",
         "summary_saved": "Summary saved",
         "summary_failed": "Summary not saved (check local app data)",
         "map_failed": "Map not saved (check local app data)",
@@ -873,6 +906,8 @@ TRANSLATIONS = {
         "log_active": "Лог: {}",
         "log_failed": "Ошибка CSV: файл отсутствует или неполон",
         "listener_failed": "Захват остановлен: перехват мыши недоступен",
+        "input_elevated": "Админ: нет Гц",
+        "input_unknown": "Гц недоступны",
         "summary_saved": "Сводка сохранена",
         "summary_failed": "Сводка не сохранена (проверьте LocalAppData)",
         "map_failed": "Карта не сохранена (проверьте LocalAppData)",
@@ -1112,6 +1147,10 @@ class FloatingTracker(tk.Toplevel):
         
         self.font_style = ("Consolas", 9, "bold")
         self.labels = {}
+        self.notice_label = tk.Label(self, font=self.font_style,
+                                     bg=self.config_data["bg"], fg=self.config_data["hz_fg"])
+        self.notice_text = None
+        self.next_visual_follow = 0.0
 
         # Подписи берутся из того же словаря, что и вся панель. Прежде они были
         # захардкожены и оставались английскими при русском интерфейсе.
@@ -1313,6 +1352,30 @@ class FloatingTracker(tk.Toplevel):
             win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, style)
         except (pywintypes.error, tk.TclError):
             logging.exception("не удалось изменить режим click-through")
+
+    def update_input_notice(self, key, now):
+        if not key:
+            if self.notice_text is not None:
+                self.notice_label.place_forget()
+                self.notice_text = None
+            return
+        if now < self.next_visual_follow:
+            return
+        self.next_visual_follow = now + 0.05
+        text = self.tr()[key]
+        if text != self.notice_text:
+            self.notice_text = text
+            self.notice_label.config(text=text, bg=self.config_data["bg"],
+                                     fg=self.config_data["hz_fg"])
+            self.notice_label.place(x=0, y=0, relwidth=1, relheight=1)
+            self.notice_label.lift()
+        if self.follow_cursor:
+            try:
+                # Position the HUD only. A cursor sample is not a mouse report.
+                x, y = win32api.GetCursorPos()
+            except pywintypes.error:
+                return  # Another input desktop is not ours to follow.
+            self.move_to(x + self.offset, y + self.offset)
 
     def set_alpha(self, alpha):
         """Прозрачность на лету."""
@@ -1789,6 +1852,12 @@ class MainControlPanel:
         
         self.tracker = None
         self.current_hz = 0
+        self.input_notice = None
+        self.next_coverage_check = 0.0
+        try:
+            self.own_integrity = process_integrity(win32api.GetCurrentProcess())
+        except pywintypes.error:
+            self.own_integrity = None
         self.logger = SessionLogger()
         self.heatmap = HeatmapManager()
         # Очередь событий с потолком: см. EVENT_QUEUE_MAXSIZE.
@@ -2093,9 +2162,7 @@ class MainControlPanel:
         измерения нельзя: строка покажет ноль (так было всегда), а график
         на месте None РАЗОРВЁТ линию, потому что рисовать нечего.
         """
-        if self.tracker is None:
-            return None
-        return self.tracker.hz
+        return None if self.tracker is None or self.input_notice else self.tracker.hz
 
     def live_dv(self):
         """Показание dV. ЕДИНСТВЕННЫЙ источник и для оверлея, и для графика.
@@ -2104,12 +2171,14 @@ class MainControlPanel:
         указателя, без единиц и без нормы. Ни шкалы "хорошо/плохо", ни
         цветовой индикации у неё быть не может.
         """
-        if self.tracker is None:
+        if self.tracker is None or self.input_notice:
             return None
         return dv_index(self.tracker.current_accel)
 
     def hz_line(self):
         """Текст строки частоты. Единственное место, где он собирается."""
+        if self.input_notice:
+            return self.tr()[self.input_notice]
         value = self.live_hz()
         return self.tr()["hz_label"].format(0 if value is None else value)
 
@@ -2388,6 +2457,10 @@ class MainControlPanel:
         # Периодическая очистка старых событий (decay)
         if self.tracker:
             now = time.perf_counter()
+            if now >= self.next_coverage_check:
+                self.next_coverage_check = now + 0.5
+                self.input_notice = foreground_input_notice(self.own_integrity)
+            self.tracker.update_input_notice(self.input_notice, now)
             self.tracker.hz = self.tracker.recent_count(self.tracker.event_times, now)
             self.tracker.cps = self.tracker.recent_count(self.tracker.click_times, now)
             # Здесь же гасится и current_hz. Прежде он писался ТОЛЬКО при
@@ -2409,7 +2482,7 @@ class MainControlPanel:
                 # Обновляем текст меток напрямую через словарь labels
                 if 'hz' in self.tracker.labels: self.tracker.labels['hz'].config(text=t["ov_hz"].format(self.tracker.hz))
                 if 'cps' in self.tracker.labels: self.tracker.labels['cps'].config(text=t["ov_cps"].format(self.tracker.cps))
-                if 'accel' in self.tracker.labels: self.tracker.labels['accel'].config(text=t["ov_accel"].format(self.live_dv()))
+                if not self.input_notice and 'accel' in self.tracker.labels: self.tracker.labels['accel'].config(text=t["ov_accel"].format(self.live_dv()))
                 if 'faults' in self.tracker.labels:
                     self.tracker.labels['faults'].config(text=t["ov_faults"].format(self.tracker.fault_counts['left'], self.tracker.fault_counts['right']))
 
@@ -3001,6 +3074,7 @@ class MainControlPanel:
             self.session_summary_enabled = self.enable_summary.get()
             self.set_export_controls_locked(True)
             self.session_perf0 = time.perf_counter()
+            self.next_coverage_check = 0.0
             self.logger.filename = ""
             self.logger.failed = False
             self.heatmap.data.clear()
@@ -3077,6 +3151,7 @@ class MainControlPanel:
             status_parts.append(t["summary_saved"] if saved else t["summary_failed"])
         self.session_summary_enabled = False
         self.heatmap.data.clear()
+        self.input_notice = None
         self.set_export_controls_locked(False)
         self.session_started = None
         # Оценка периода принадлежит сессии и обязана уйти вместе с ней.
@@ -3157,11 +3232,12 @@ class MainControlPanel:
         # присвоение .icon сериализует картинку во временный ICO-файл на диске
         # (_assert_icon_handle -> serialized_image); при неизменном показании
         # это была запись на диск дважды в секунду всё время работы.
+        tray_value = "--" if self.input_notice else self.current_hz
         if (self.icon_ready.is_set() and self.icon.visible
-                and self.current_hz != self.tray_icon_value):
+                and tray_value != self.tray_icon_value):
             try:
-                self.icon.icon = self.create_dynamic_icon(self.current_hz)
-                self.tray_icon_value = self.current_hz
+                self.icon.icon = self.create_dynamic_icon(tray_value)
+                self.tray_icon_value = tray_value
             except Exception:
                 logging.exception("не удалось обновить иконку в трее")
 
@@ -3197,7 +3273,8 @@ class MainControlPanel:
         """
         if self.tracker is None:
             return self.tray_tip_base()
-        return "%s -- %s" % (self.tray_tip_base(), self.wheel_line())
+        status = self.tr()[self.input_notice] if self.input_notice else self.wheel_line()
+        return "%s -- %s" % (self.tray_tip_base(), status)
 
     def shutdown(self):
         """Единственная точка выхода: и крестик окна, и пункт трея.

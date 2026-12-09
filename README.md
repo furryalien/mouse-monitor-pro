@@ -141,6 +141,14 @@ hook-free regression tests, run `.\.venv\Scripts\python tests\run_all.py`.
 Only use `--interactive` or the standalone hardware probes on a dedicated test
 desktop: they can capture real input or move the pointer.
 
+**Administrator terminals:** Windows may withhold mouse-hook events when the
+foreground app has a higher integrity level than the monitor. In Follow cursor
+mode the HUD still follows the system pointer on the same desktop, but displays
+**Elevated: no Hz**. The tray shows `--` and the live graphs leave a gap. Cursor
+positions sampled to move the HUD are not logged or counted as input. If the
+foreground privilege level cannot be checked, the HUD says **Hz unavailable**.
+Normal readings resume automatically when you return to an ordinary window.
+
 For a local **unsigned** build, install `requirements-build.txt` in the clean
 environment instead and run `.\.venv\Scripts\python -m PyInstaller MouseMonitorPro.spec`.
 Runtime and build requirements include exact versions and wheel SHA-256 hashes.

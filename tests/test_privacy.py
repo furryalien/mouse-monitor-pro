@@ -151,3 +151,31 @@ class PrivacyTests(unittest.TestCase):
         self.panel.stop_session()
         self.assertTrue(self.panel.data_queue.empty())
         self.assertEqual(self.panel.total_events, 300)
+
+
+class ForegroundCoverageTests(unittest.TestCase):
+    def test_integrity_check_distinguishes_higher_equal_and_unknown(self):
+        with patch.object(app.win32gui, "GetForegroundWindow", return_value=10), \
+                patch.object(app.win32process, "GetWindowThreadProcessId", return_value=(1, -1)), \
+                patch.object(app.win32api, "OpenProcess") as op, \
+                patch.object(app, "process_integrity", side_effect=[0x3000, 0x2000]):
+            self.assertEqual(app.foreground_input_notice(0x2000), "input_elevated")
+            self.assertIsNone(app.foreground_input_notice(0x2000))
+            self.assertEqual(op.return_value.Close.call_count, 2)
+            op.side_effect = app.pywintypes.error(5, "OpenProcess", "Access denied")
+            self.assertEqual(app.foreground_input_notice(0x2000), "input_unknown")
+
+    def test_visual_follow_is_not_a_mouse_report(self):
+        hud = Mock()
+        hud.next_visual_follow, hud.notice_text, hud.offset = 0, None, 12
+        hud.follow_cursor = True
+        hud.tr.return_value = app.TRANSLATIONS["English"]
+        hud.config_data = app.SKINS["Dark (Default)"]
+        with patch.object(app.win32api, "GetCursorPos", return_value=(45, 60)) as cursor:
+            app.FloatingTracker.update_input_notice(hud, "input_elevated", 2.0)
+            app.FloatingTracker.update_input_notice(hud, "input_elevated", 2.01)
+            cursor.assert_called_once()
+            hud.move_to.assert_called_once_with(57, 72)
+            hud.update_data.assert_not_called()
+            app.FloatingTracker.update_input_notice(hud, None, 2.02)
+            hud.notice_label.place_forget.assert_called_once()
