@@ -38,6 +38,7 @@ root = tk.Tk()
 root.withdraw()
 A.apply_ui_scaling(root)
 app = A.MainControlPanel(root)
+app.enable_summary.set(True)
 root.update()
 LOGS = os.path.join(A.data_dir(), "logs")
 
@@ -143,7 +144,7 @@ check("медиана не больше 90-го процентиля",
 check("90-й процентиль не больше пика",
       A.percentile(ordered, 0.9) <= ordered[-1])
 
-before = set(os.listdir(LOGS))
+before = set(os.listdir(LOGS)) if os.path.isdir(LOGS) else set()
 app.stop_session()
 root.update()
 fresh = [n for n in set(os.listdir(LOGS)) - before if "_summary" in n]

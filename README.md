@@ -1,7 +1,27 @@
-# Mouse Monitor Pro v3
+# Mouse Monitor Pro v3.1.1
 
 A high-performance hardware monitoring utility for mouse diagnostics, performance tracking, and hardware fault detection. This tool provides real-time overlays for polling rate, acceleration, and physical button health.
 
+## Privacy on a work or shared PC
+
+**Start** monitors mouse activity across applications on your interactive desktop;
+**Stop** or **Exit** ends capture. Stop before handing a shared login to anyone
+else. Hiding overlay fields does not change what an enabled export contains.
+With the defaults, you can use the live graphs and tray Hz without saving a CSV,
+heatmap, summary, or diagnostic log. Choose exports **before** starting a session:
+
+| Export | What it records | Location under `%LOCALAPPDATA%\MouseMonitorPro` |
+|--------|-----------------|-----------------------------------------------|
+| CSV | Timestamps, exact desktop coordinates, button/wheel events and rates | `logs\` |
+| Heatmap | Movement density across monitors, not a screenshot | `heatmaps\` |
+| Summary | Session time, activity counts, pointing-device details and pointer settings | `logs\` |
+
+Each export is off by default. Exports stay on disk until you delete them.
+The app no longer tries the EXE folder or current directory if saving fails.
+It refuses redirected export directories and known OneDrive roots; keep the
+Windows profile private. It does not relocate or delete older versions' files.
+Check the old EXE/script folder (and synced copies) if you previously ran v3.1.
+The app does not install a driver or require administrator privileges.
 
 ## Features
 
@@ -19,7 +39,7 @@ A high-performance hardware monitoring utility for mouse diagnostics, performanc
   dependency. They appear in the free space on the right **only when there is room for
   them** — below that width there are no graphs and no reserved empty area — and a line
   in the panel says so, because the window opens at its minimum size.
-- A plain-text session summary written next to the CSV on stop: totals, peak rates,
+- An optional plain-text session summary written on stop: totals, peak rates,
   fault episodes, wheel health, pointer settings, and the report-period estimate with
   its full harmonic ladder and the conditions it was measured under. It opens with the
   app, CSV and summary format versions so a file attached to a bug report identifies
@@ -50,7 +70,7 @@ A high-performance hardware monitoring utility for mouse diagnostics, performanc
   the panel reports the measured interval between device reports and names the standard
   step it lands on (125 / 250 / 500 / 1000 / 2000 Hz). When the conditions are not met
   it says so instead of guessing — see *Refused to guess* below.
-- **A session summary** written next to the CSV when you stop: totals, peak rates,
+- **An opt-in session summary** written when you stop: totals, peak rates,
   fault episodes, wheel health, pointer settings, and the report-period estimate with
   the conditions it was measured under. It checks itself for contradictions and prints
   them rather than presenting impossible numbers as fact.
@@ -75,7 +95,7 @@ A high-performance Windows utility designed for gamers, developers, and hardware
 ## Key Features
 - **📊 Session Analytics & Logging**: Record all mouse telemetry (coordinates, acceleration, polling rate, clicks) into CSV files for post-session analysis.
 - **⚡ Click Frequency (CPS)**: Real-time Clicks Per Second display on the HUD overlay.
-- **🔥 Cursor Heatmap**: Automatically generates a high-resolution movement heatmap (PNG) at the end of each session.
+- **🔥 Cursor Heatmap**: Saves a movement-density PNG on stop when enabled.
 - **🎨 Advanced Overlay Styling**: 
   - **Transparency**: Adjustable alpha levels via slider.
   - **Click-through Mode**: HUD becomes non-interactive, allowing you to click on windows behind the overlay.
@@ -91,9 +111,8 @@ before the download link, not in a notes section.
 
 ### Antivirus
 
-The executable is unsigned and installs a global input hook, so SmartScreen and some
-AV heuristics will flag it. UPX compression — itself a common heuristic trigger — is
-explicitly disabled in the build spec.
+Older upstream v3.1 binaries are unsigned; these fixes do not apply to them.
+Do not bypass SmartScreen or endpoint controls. Use an approved build.
 
 
 
@@ -104,29 +123,50 @@ explicitly disabled in the build spec.
 - **Visual Skins**: Multiple themes including Dark (Default), Cyberpunk, and Matrix.
 
 ## Installation & Usage
-1. **Install dependencies**:
-   ```bash
-   pip install -r requirements.txt
-   ```
-2. **Run the application**:
-   ```bash
-   python mouse_info_app.py
-   ```
+For an approved source checkout on Windows x64, use a clean virtual environment:
 
-Building the executable
-pip install pyinstaller
-pyinstaller MouseMonitorPro.spec
-Produces dist\MouseMonitorPro.exe, a single file of roughly 21 MB when
-built in a clean virtual environment. Building inside an environment that has
-many unrelated packages installed produces a noticeably larger file — the same
-spec gave 34 MB on the development machine — because PyInstaller collects what
-it finds. The spec embeds
-the DPI-awareness manifest, sets console=False, and disables UPX on purpose (UPX is a
-common antivirus heuristic trigger and is not on most machines' PATH anyway).
+```powershell
+py -3.14 -m venv .venv
+.\.venv\Scripts\python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
+.\.venv\Scripts\python mouse_info_app.py
+```
+
+For a local **unsigned** build, install `requirements-build.txt` in the clean
+environment instead and run `.\.venv\Scripts\python -m PyInstaller MouseMonitorPro.spec`.
+Runtime and build requirements include exact versions and wheel SHA-256 hashes.
+When updating them, resolve the Windows transitive dependencies, review the new
+wheels and hashes, and run the tests and packaging job before tagging.
+
+### Signed releases from this fork
+
+The [release workflow](.github/workflows/release.yml) builds the tagged source on a
+GitHub-hosted Windows runner. A separate job signs the EXE, checks its publisher and
+timestamp, attests the resulting ZIP and only then creates a release. PRs cannot
+run the signing job. An unsigned intermediate Actions artifact is **not** a release.
+
+Before the first release, protect the `v*` tag namespace and the `release` GitHub
+environment (restrict deployment to release tags and require a reviewer). Configure
+[Azure Artifact Signing with OIDC](https://github.com/Azure/artifact-signing-action/blob/main/docs/OIDC.md)
+for that repository and environment, with signer access only to the intended
+certificate profile. Set environment variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+`AZURE_SUBSCRIPTION_ID`, `SIGNING_ENDPOINT`, `SIGNING_ACCOUNT`, `SIGNING_PROFILE`
+and `SIGNING_SUBJECT` (the exact expected certificate subject). Never put signing
+keys in the repo. Push a **new** reviewed version tag; do not replace old assets.
+
+Before running a fork release, verify the ZIP against the expected workflow and
+source tag (replace `vX.Y.Z` with the release you chose):
+
+```powershell
+gh attestation verify MouseMonitorPro.zip --repo furryalien/mouse-monitor-pro --signer-workflow furryalien/mouse-monitor-pro/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
+```
+
+Only proceed if verification succeeds. Extract into a new folder, then run
+`Get-AuthenticodeSignature .\MouseMonitorPro.exe | Format-List Status,SignerCertificate`
+and confirm `Valid` and the expected publisher with your administrator.
 
 ## Requirements
 - **OS**: Windows 10 / 11
-- **Python**: 3.7 or higher
+- **Python (source)**: x64 CPython 3.11, 3.12 or 3.14 (wheel hashes provided).
 
 ## License
 This project is open-source. Feel free to contribute or modify for personal use.

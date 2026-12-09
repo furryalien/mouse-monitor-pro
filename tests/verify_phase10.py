@@ -38,6 +38,7 @@ root = tk.Tk()
 root.withdraw()
 A.apply_ui_scaling(root)
 app = A.MainControlPanel(root)
+app.enable_summary.set(True)
 root.update()
 LOGS = os.path.join(A.data_dir(), "logs")
 

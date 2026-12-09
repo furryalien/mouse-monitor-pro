@@ -1,0 +1,76 @@
+name: Build and sign Windows release
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.14.11'
+          architecture: x64
+      - run: python -m venv .venv
+      - run: |
+          .\.venv\Scripts\python -m pip --isolated install --require-hashes --only-binary=:all: -r requirements-build.txt
+      - run: .\.venv\Scripts\python -m unittest discover -s tests -p test_privacy.py -v
+      - run: .\.venv\Scripts\python -m PyInstaller --clean --noconfirm MouseMonitorPro.spec
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-build-input
+          path: dist/MouseMonitorPro.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: windows-2025
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-build-input
+          path: dist
+      - uses: azure/login@eec3c95657c1536435858eda1f3ff5437fee8474 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\MouseMonitorPro.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify publisher and package the signed executable
+        env:
+          EXPECTED_PUBLISHER: ${{ vars.SIGNING_SUBJECT }}
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath dist\MouseMonitorPro.exe
+          if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or !$env:EXPECTED_PUBLISHER -or $sig.SignerCertificate.Subject -cne $env:EXPECTED_PUBLISHER) {
+            throw 'Missing timestamp or invalid/unexpected Authenticode signer; refusing to release.'
+          }
+          Compress-Archive -LiteralPath dist\MouseMonitorPro.exe -DestinationPath MouseMonitorPro.zip
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: MouseMonitorPro.zip
+      - name: Publish only after signing and attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" MouseMonitorPro.zip --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes

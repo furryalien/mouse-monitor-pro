@@ -1,23 +1,15 @@
-# Lower bounds are the versions this project is actually verified against on the
-# development machine (Windows 11, Python 3.11.9 x64). There are deliberately no
-# upper bounds: nobody has tested them, and inventing one would forbid versions
-# that may well work fine.
-#
-# This file is ASCII on purpose. pip decodes requirements files using the system
-# locale codepage unless a coding declaration is present, so non-ASCII comments
-# here break "pip install -r requirements.txt" on any machine whose locale is not
-# UTF-8 -- which is most Windows machines. (Found the hard way, in a clean venv.)
-
-# 1.8.1 is NOT a cosmetic requirement. The synthetic-event filter depends on the
-# `injected` argument that pynput passes to the on_move / on_click handlers. A
-# version that does not pass it leaves the filter permanently inert: no error, no
-# warning, just no filtering.
-pynput>=1.8.1
-
-pystray>=0.19.5
-Pillow>=12.1.0
-wmi>=1.5.1
-pywin32>=311
-
-# Building the EXE (pyinstaller MouseMonitorPro.spec) additionally needs
-# pyinstaller>=6.18.0. It is not listed here: running from source does not need it.
+# Windows x64 CPython 3.11, 3.12 or 3.14. Hashes are for wheels, not sdists.
+--require-hashes
+--only-binary=:all:
+pynput==1.8.2 --hash=sha256:8cc38cf13a6ab2749cb375678be8a0fd705d7ce49c8001ff5db4007a723bbef1
+pystray==0.19.5 --hash=sha256:a0c2229d02cf87207297c22d86ffc57c86c227517b038c0d3c59df79295ac617
+pillow==13.0.0 \
+    --hash=sha256:d7710eb676e9bb68965cb045be0d333b4c0d7f9dfbaa7fbf121385b1588683d3 \
+    --hash=sha256:ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b \
+    --hash=sha256:f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a
+WMI==1.5.1 --hash=sha256:1d6b085e5c445141c475476000b661f60fff1aaa19f76bf82b7abb92e0ff4942
+pywin32==312 \
+    --hash=sha256:d11417d84412f859b722fad0841b3614459ed0047f7542d8362e77884f6b6e8a \
+    --hash=sha256:b457f6d628a47e8a7346ce22acb7e1a46a4a78b52e1d17e1af56871bd19a93bc \
+    --hash=sha256:a4dd3a848290ef724347b19f301045831d8e802fa4464f491b98b1e0a081432e
+six==1.17.0 --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274

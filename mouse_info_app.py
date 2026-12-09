@@ -22,54 +22,28 @@ import win32api
 import win32con
 import pywintypes
 
-# --- Диагностический лог -----------------------------------------------------
-# Сборка идёт с console=False, поэтому stdout и traceback уходят в никуда.
-# Всё, что нужно увидеть постфактум, пишется в файл рядом с приложением.
-
-def app_dir():
-    """Каталог рядом с исполняемым файлом (для onefile-сборки -- рядом с .exe)."""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
-
-
-DATA_DIR = None
-
-
 def data_dir():
-    """Каталог для логов, теплокарт и диагностического лога.
+    """Resolve the per-user export root without creating or probing files."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    drive, tail = os.path.splitdrive(local)
+    if not (len(drive) == 2 and drive[1] == ":" and tail.startswith(("\\", "/"))):
+        raise OSError("LOCALAPPDATA must be an absolute local drive path")
+    return os.path.join(local, "MouseMonitorPro")
 
-    Относительные пути ("logs", "heatmaps") разрешались от текущего рабочего
-    каталога. У EXE, запущенного из ярлыка или автозагрузки, это может быть
-    C:\\Windows\\System32, где создать каталог нельзя: os.makedirs бросал
-    PermissionError прямо в обработчике кнопки, а при console=False traceback
-    уходил в никуда и кнопка просто переставала работать.
 
-    Пишем рядом с приложением; если туда нельзя -- в %LOCALAPPDATA%.
-    """
-    global DATA_DIR
-    if DATA_DIR:
-        return DATA_DIR
-
-    candidates = [app_dir()]
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        candidates.append(os.path.join(local, "MouseMonitorPro"))
-
-    for directory in candidates:
-        try:
-            os.makedirs(directory, exist_ok=True)
-            probe = os.path.join(directory, ".write_test")
-            with open(probe, "w"):
-                pass
-            os.remove(probe)
-            DATA_DIR = directory
-            return DATA_DIR
-        except OSError:
-            continue
-
-    DATA_DIR = os.path.abspath(".")
-    return DATA_DIR
+def export_dir(name):
+    directory = os.path.join(data_dir(), name)
+    resolved = os.path.normcase(os.path.realpath(directory))
+    if resolved != os.path.normcase(os.path.normpath(directory)):
+        raise OSError("Refusing redirected export directory")
+    for key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        sync_root = os.environ.get(key)
+        if sync_root:
+            root = os.path.normcase(os.path.realpath(sync_root))
+            if resolved == root or resolved.startswith(root.rstrip("\\") + "\\"):
+                raise OSError("Refusing export into OneDrive")
+    os.makedirs(directory, exist_ok=True)
+    return directory
 
 
 # Значения по умолчанию в Windows -- нужны, чтобы отличить "пользователь не
@@ -166,19 +140,9 @@ def unique_path(directory, stem, extension, limit=100):
 
 
 def setup_logging():
-    """Ставит файловый лог. Никогда не роняет старт: если писать некуда,
-    приложение обязано работать дальше -- просто без лога."""
-    try:
-        logging.basicConfig(
-            filename=os.path.join(data_dir(), "mouse_monitor.log"),
-            filemode="a",
-            level=logging.INFO,
-            format="%(asctime)s %(levelname)-7s %(threadName)-10s %(message)s",
-            encoding="utf-8",
-        )
-        return data_dir()
-    except OSError:
-        return None
+    """Diagnostics go to the attached console only, never to an application file."""
+    handler = logging.StreamHandler() if sys.stderr is not None else logging.NullHandler()
+    logging.basicConfig(handlers=[handler], level=logging.WARNING)
 
 
 # Очередь событий ограничена. Продюсер -- поток низкоуровневого хука, до
@@ -642,7 +606,7 @@ CSV_FORMAT_VERSION = 4
 #
 # Форматы CSV и сводки версионируются отдельно и точнее -- их читают
 # программы, а версию приложения читает человек.
-APP_VERSION = "3.1"
+APP_VERSION = "3.1.1"
 
 # Версия формата сводки. Поднимается, когда меняется состав или порядок
 # разделов, чтобы чужой разборщик не гадал, что перед ним.
@@ -787,8 +751,9 @@ TRANSLATIONS = {
         "show_hz": "Show cursor event rate",
         "show_cps": "Show click frequency (CPS)",
         "show_faults": "Show button faults (DC)",
-        "enable_logging": "Enable logging (.csv)",
+        "enable_logging": "Save timestamped coordinates and clicks (.csv)",
         "enable_heatmap": "Generate heatmap (.png)",
+        "enable_summary": "Save session and device summary (.txt)",
         "overlay_style": "OVERLAY STYLING",
         "click_through": "Click-through mode",
         "transparency": "Transparency:",
@@ -816,7 +781,10 @@ TRANSLATIONS = {
         "wheel_few": "Wheel: {} ticks, too few to judge",
         "wheel_unusable": "Wheel: high-resolution, cannot count",
         "log_active": "Log: {}",
-        "log_failed": "Log: FAILED (see mouse_monitor.log)",
+        "log_failed": "CSV not saved (check local app data)",
+        "summary_saved": "Summary saved",
+        "summary_failed": "Summary not saved (check local app data)",
+        "map_failed": "Map not saved (check local app data)",
         "map_active": "Map active",
         "log_saved": "Log saved",
         "map_saved": "Map saved",
@@ -859,8 +827,9 @@ TRANSLATIONS = {
         "show_hz": "Частота событий курсора",
         "show_cps": "Показывать клики (CPS)",
         "show_faults": "Ошибки кнопок (даблклик)",
-        "enable_logging": "Включить запись лога (.csv)",
+        "enable_logging": "Записывать время, координаты и клики (.csv)",
         "enable_heatmap": "Генерировать тепловую карту (.png)",
+        "enable_summary": "Сохранять сводку с данными устройства (.txt)",
         "overlay_style": "СТИЛИЗАЦИЯ OVERLAY",
         "click_through": "Click-through (сквозь окно)",
         "transparency": "Прозрачность:",
@@ -888,7 +857,10 @@ TRANSLATIONS = {
         "wheel_few": "Колесо: тиков {}, мало для оценки",
         "wheel_unusable": "Колесо: высокое разрешение, счёт недоступен",
         "log_active": "Лог: {}",
-        "log_failed": "Лог: ОШИБКА (см. mouse_monitor.log)",
+        "log_failed": "CSV не сохранён (проверьте LocalAppData)",
+        "summary_saved": "Сводка сохранена",
+        "summary_failed": "Сводка не сохранена (проверьте LocalAppData)",
+        "map_failed": "Карта не сохранена (проверьте LocalAppData)",
         "map_active": "Карта активна",
         "log_saved": "Лог сохранен",
         "map_saved": "Карта сохранена",
@@ -956,8 +928,7 @@ class HeatmapManager:
         self.is_active = False
         if not self.data: return None
         try:
-            directory = os.path.join(data_dir(), "heatmaps")
-            os.makedirs(directory, exist_ok=True)
+            directory = export_dir("heatmaps")
                         
             img = Image.new('RGB', (self.screen_w, self.screen_h), (0, 0, 0))
             draw = ImageDraw.Draw(img)
@@ -977,7 +948,8 @@ class HeatmapManager:
             fname = unique_path(
                 directory,
                 "heatmap_%s" % datetime.now().strftime("%Y%m%d_%H%M%S"), ".png")
-            img.save(fname)
+            with open(fname, "xb") as handle:
+                img.save(handle, format="PNG")
             return fname
         except Exception:
             # print уходил в никуда: сборка идёт с console=False.
@@ -996,13 +968,10 @@ class SessionLogger:
 
         Отказ не имеет права уйти наружу: start() зовётся из обработчика
         кнопки уже ПОСЛЕ создания оверлея, а при console=False traceback
-        уходит в никуда -- кнопка просто переставала бы работать. Каталог
-        проверен на запись ещё в data_dir(), но носитель может отвалиться
-        между проверкой и открытием файла.
+        уходит в никуда -- кнопка просто переставала бы работать.
         """
         try:
-            directory = os.path.join(data_dir(), "logs")
-            os.makedirs(directory, exist_ok=True)
+            directory = export_dir("logs")
             self.filename = unique_path(
                 directory,
                 "session_%s" % datetime.now().strftime("%Y%m%d_%H%M%S"), ".csv")
@@ -1805,6 +1774,8 @@ class MainControlPanel:
         self.active_seconds = set()      # номера секунд, в которые были события
         self.session_csv = None
         self.session_png = None
+        self.logger.filename = ""
+        self.heatmap.data.clear()
         # Последняя оценка периода репортов и лучшая за сессию. Лучшей
         # считается годная с наибольшим числом интервалов: в сводке нужна не
         # та, что пришлась на момент остановки, а самая обеспеченная данными.
@@ -1836,6 +1807,8 @@ class MainControlPanel:
         self.show_faults = tk.BooleanVar(value=True)
         self.enable_logging = tk.BooleanVar(value=False)
         self.enable_heatmap = tk.BooleanVar(value=False)
+        self.enable_summary = tk.BooleanVar(value=False)
+        self.session_summary_enabled = False
         self.overlay_alpha = tk.DoubleVar(value=0.8)
         self.click_through = tk.BooleanVar(value=False)
         self.skin_var = tk.StringVar(value="Dark (Default)")
@@ -1978,11 +1951,16 @@ class MainControlPanel:
                               ("show_accel", self.show_accel),
                               ("show_hz", self.show_hz),
                               ("show_cps", self.show_cps),
-                              ("show_faults", self.show_faults),
-                              ("enable_logging", self.enable_logging),
-                              ("enable_heatmap", self.enable_heatmap)):
+                              ("show_faults", self.show_faults)):
             ttk.Checkbutton(self.frame, text=t[key],
                             variable=variable).pack(fill="x")
+
+        self.export_controls = []
+        for key in ("enable_logging", "enable_heatmap", "enable_summary"):
+            control = ttk.Checkbutton(self.frame, text=t[key], variable=getattr(self, key))
+            control.pack(fill="x")
+            self.export_controls.append(control)
+        self.set_export_controls_locked(self.tracker is not None)
 
         head(t["overlay_style"])
         ttk.Checkbutton(self.frame, text=t["click_through"],
@@ -2590,13 +2568,12 @@ class MainControlPanel:
 
         Никогда не роняет остановку сессии: сводка -- удобство, а не данные.
         """
-        if self.session_started is None:
+        if not self.session_summary_enabled or self.session_started is None:
             return None
         # Сводка -- технический артефакт рядом с CSV, и язык у неё такой же:
         # английский. Локализованы показания в UI, а не содержимое файлов.
         try:
-            directory = os.path.join(data_dir(), "logs")
-            os.makedirs(directory, exist_ok=True)
+            directory = export_dir("logs")
             path = unique_path(
                 directory,
                 "session_%s_summary" % self.session_started.strftime(
@@ -2851,7 +2828,7 @@ class MainControlPanel:
             add("All numbers are summed over every device that moves the"
                 " cursor;")
             add("a low-level hook cannot tell them apart. See README.")
-            with open(path, "w", encoding="utf-8") as handle:
+            with open(path, "x", encoding="utf-8") as handle:
                 handle.write("\n".join(lines) + "\n")
             return path
         except OSError:
@@ -2937,6 +2914,10 @@ class MainControlPanel:
         logging.info("хук мыши снят; отфильтровано синтетических событий: %d",
                      self.injected_events)
 
+    def set_export_controls_locked(self, locked):
+        for control in self.export_controls:
+            control.state(["disabled" if locked else "!disabled"])
+
     def toggle_tracker(self):
         t = self.tr()
         if self.tracker is None:
@@ -2948,7 +2929,8 @@ class MainControlPanel:
                 'cps': self.show_cps.get(),
                 'faults': self.show_faults.get()
             }
-            if not any(show_config.values()) and not self.enable_logging.get() and not self.enable_heatmap.get(): 
+            if not (any(show_config.values()) or self.enable_logging.get()
+                    or self.enable_heatmap.get() or self.enable_summary.get()):
                 return
                 
             self.tracker = FloatingTracker(
@@ -2967,6 +2949,8 @@ class MainControlPanel:
             self.dropped_events = 0
             self.injected_events = 0
             self.session_started = datetime.now()
+            self.session_summary_enabled = self.enable_summary.get()
+            self.set_export_controls_locked(True)
             self.session_perf0 = time.perf_counter()
             self.peak_hz = 0
             self.peak_cps = 0
@@ -2983,8 +2967,6 @@ class MainControlPanel:
             status_parts = []
             if self.enable_logging.get():
                 fname = self.logger.start()
-                # Отказ открытия лога виден пользователю, а не только в
-                # диагностическом логе: сессия при этом продолжается.
                 status_parts.append(t["log_active"].format(os.path.basename(fname))
                                     if fname else t["log_failed"])
                 self.session_csv = fname
@@ -3021,13 +3003,19 @@ class MainControlPanel:
             if saved:
                 self.session_png = saved
                 status_parts.append(t["map_saved"])
+            elif self.heatmap.data:
+                status_parts.append(t["map_failed"])
 
         # Сводка пишется ПОСЛЕ закрытия лога и сохранения карты -- чтобы знать
         # их имена -- и ДО сноса оверлея, потому что берёт счётчики из него.
         # Проверенный порядок останова (хук -> очередь -> лог -> PNG ->
         # оверлей) при этом не меняется: добавлен шаг, а не переставлены
         # существующие.
-        self.write_session_summary()
+        if self.session_summary_enabled:
+            saved = self.write_session_summary()
+            status_parts.append(t["summary_saved"] if saved else t["summary_failed"])
+        self.session_summary_enabled = False
+        self.set_export_controls_locked(False)
         self.session_started = None
         # Оценка периода принадлежит сессии и обязана уйти вместе с ней.
         # Иначе строка панели держит "Период репортов: 1.00 мс (~1000 Гц)"

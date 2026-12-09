@@ -119,7 +119,8 @@ print()
 print("=== 5. каталоги данных не зависят от CWD ===")
 print("  data_dir() =", A.data_dir())
 check("data_dir абсолютный", os.path.isabs(A.data_dir()))
-check("data_dir рядом с приложением", A.data_dir() == A.app_dir(), A.data_dir())
+check("data_dir использует LocalAppData",
+      A.data_dir() == os.path.join(os.environ["LOCALAPPDATA"], "MouseMonitorPro"), A.data_dir())
 
 print()
 print("=== 6. закрытие крестиком сохраняет и PNG, и CSV ===")
