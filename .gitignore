@@ -23,6 +23,8 @@ env/
 # программа запущена из другого места.
 logs/
 heatmaps/
+stalls/
+stall_*.json
 *.csv
 *_summary.txt
 *.log

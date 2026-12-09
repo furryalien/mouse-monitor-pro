@@ -8,13 +8,15 @@ A high-performance hardware monitoring utility for mouse diagnostics, performanc
 **Stop** or **Exit** ends capture. Stop before handing a shared login to anyone
 else. Hiding overlay fields does not change what an enabled export contains.
 With the defaults, you can use the live graphs and tray Hz without saving a CSV,
-heatmap, summary, or diagnostic log. Choose exports **before** starting a session:
+heatmap, summary, or diagnostic log. Choose CSV, heatmap, and summary **before**
+starting a session. Stall recording can be switched on or off while monitoring.
 
 | Export | What it records | Location under `%LOCALAPPDATA%\MouseMonitorPro` |
 |--------|-----------------|-----------------------------------------------|
 | CSV | Timestamps, exact desktop coordinates, button/wheel events and rates | `logs\` |
 | Heatmap | Movement density across monitors, not a screenshot | `heatmaps\` |
 | Summary | Session time, activity counts, pointing-device details and pointer settings | `logs\` |
+| Suspected stalls | UTC time, input timing, and system/process resource samples near the incident | `stalls\` |
 
 Each export is off by default. Exports stay on disk until you delete them.
 The app no longer tries the EXE folder or current directory if saving fails.
@@ -23,6 +25,52 @@ It refuses redirected export directories and known OneDrive roots; keep the
 Windows profile private. It does not relocate or delete older versions' files.
 Check the old EXE/script folder (and synced copies) if you previously ran v3.1.
 The app does not install a driver or require administrator privileges.
+
+### Record a suspected input stall
+
+Check **Save stalls + process usage (.json)** before **Start** or at any time while
+monitoring. Switching it on starts detection and process sampling from that point,
+not retroactively. Uncheck it to stop sampling and finish any pending snapshot
+without stopping the Hz monitor. The default threshold is **100 ms**; choose
+50–250 ms at any time to change the threshold for new incidents. Use **Open stall snapshots**
+to review previous incidents. No file is created for an uneventful session.
+
+- **Delayed input:** a non-injected mouse movement, click, or wheel event reached the
+  Windows hook at least the threshold after the event's Windows timestamp. This is
+  an approximate delivery delay, not the latency of the app under the cursor.
+- **Interrupted motion:** after sustained movement, a gap of up to 500 ms exceeds
+  the selected threshold and is at least four times the usual interval. The cursor
+  must jump forward by a distance consistent with continued movement, then keep
+  moving in that direction. Simply stopping the mouse, starting again normally,
+  or seeing Hz fall to zero does not trigger a snapshot.
+
+Each JSON groups nearby evidence and includes up to one second before and 250 ms
+after the trigger in 50 ms buckets: event counts, maximum Windows delivery delay,
+maximum wait in this monitor's queue, and the session's dropped-event count.
+Snapshots contain **no screenshot, absolute coordinates, window titles, or typed
+text**. A one-second cooldown and 100-snapshot session limit bound recording.
+Detection skips unavailable input coverage. A rendering-only freeze can go unseen;
+a snapshot records evidence of a possible hitch, not proof of a visible freeze.
+
+The JSON's **`performance.samples`** contains the closest available samples before
+and at/after the stall, each within two seconds. Sampling runs roughly once per
+second, off the input and UI threads, only while stall recording is enabled.
+`offset_from_stall_ms` locates each sample relative to the event; `interval_ms` is
+the averaging window for rates. These averages can dilute a short spike and do
+not establish which process caused a stall.
+
+- `system`: total CPU utilization, used and available physical memory, and
+  physical-disk read/write throughput (bytes per second).
+- `processes`: process name and PID, CPU percentage of the whole machine,
+  resident memory (`working_set_bytes`), and read/write rates. `top_pids` ranks
+  the five busiest processes by each metric, not just by CPU. No command
+  lines, user names or executable paths are saved.
+- `io_*_Bps` is general process I/O and can include network or device traffic.
+  `disk_*_Bps` uses the separate Windows process disk-usage report. To limit
+  overhead, disk rates are measured for the top CPU, memory and I/O
+  candidates; `sampled_disk_Bps` ranks only that measured subset. A new or
+  inaccessible process may have `null` rates. Missing data is not zero, and
+  the original input incident is still saved if performance data is unavailable.
 
 ## Features
 

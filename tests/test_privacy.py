@@ -1,8 +1,11 @@
 """Windows privacy regressions. No window, tray, hardware query or input hook."""
 from contextlib import ExitStack, chdir
 from pathlib import Path
+import json
 import os
 import tempfile
+from threading import Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -173,6 +176,159 @@ class PrivacyTests(unittest.TestCase):
             tracker.set_position_mode.assert_called_with("taskbar")
         self.assertIs(self.panel.tracker, tracker)
         app.mouse.Listener.assert_called_once()
+
+    def test_real_delayed_event_writes_a_private_snapshot_even_on_stop(self):
+        p = self.panel
+        p.enable_stalls.set(True)
+        performance = {"status": "available", "samples": [{"offset_from_stall_ms": 12}]}
+        with patch.object(app, "PerformanceSampler") as sampler, \
+                patch.object(app.threading, "Thread", Thread), \
+                patch.object(app, "foreground_input_notice", return_value=None), \
+                patch.object(app.win32api, "GetTickCount", return_value=40):
+            sampler.return_value.for_incident.return_value = performance
+            p.toggle_tracker()
+            callbacks = app.mouse.Listener.call_args.kwargs
+            # Exercise timestamp wrap and the actual listener -> queue -> file path.
+            self.assertTrue(callbacks["win32_event_filter"](0, SimpleNamespace(time=2**32 - 80)))
+            callbacks["on_scroll"](12345, 67890, 0, 1, True)  # injected: ignored
+            p.process_events()
+            self.assertEqual(p.stalls.count, 0)
+            callbacks["on_scroll"](12345, 67890, 0, 1, False)
+            p.stop_session()
+            sampler.return_value.start.assert_called_once()
+            sampler.return_value.stop.assert_called_once()
+        files = list(self.local.rglob("*.*"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].parent, self.local / "MouseMonitorPro" / "stalls")
+        record = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["performance"], performance)
+        self.assertEqual(record["evidence"], [{"kind": "delayed_windows_input", "duration_ms": 120,
+                                              "input_type": "scroll"}])
+        self.assertFalse(record["post_window_complete"])
+        self.assertEqual(record["timing_bins"][0]["events"], 1)
+        self.assertEqual(p.stalls_saved, 1)
+        self.assertFalse(any(k in record["timing_bins"][0] for k in ("x", "y", "button")))
+
+    def test_live_stall_opt_in_and_threshold_do_not_restart_monitor(self):
+        p = self.panel
+        with patch.object(app, "PerformanceSampler") as sampler, \
+                patch.object(app.threading, "Thread", Thread), \
+                patch.object(app, "foreground_input_notice", return_value=None), \
+                patch.object(app.win32api, "GetTickCount", return_value=200) as tick:
+            sampler.return_value.for_incident.return_value = {"status": "warming_up", "samples": []}
+            p.toggle_tracker()
+            tracker = p.tracker
+            callbacks = app.mouse.Listener.call_args.kwargs
+
+            def send():
+                callbacks["win32_event_filter"](0, SimpleNamespace(time=80))
+                callbacks["on_scroll"](0, 0, 0, 1, False)
+
+            send()  # Pending from before opt-in: no timing collection or retrospective detection.
+            tick.assert_not_called()
+            p.enable_stalls.set(True)
+            p.on_stall_toggle()
+            p.process_events()
+            self.assertFalse(p.stalls.bins)
+            send()
+            p.process_events()
+            self.assertIsNotNone(p.stalls.incident)
+            p.stall_threshold.set("250")
+            p.on_stall_threshold_change()
+            send()
+            p.process_events()
+            self.assertIsNone(p.stalls.incident)
+            self.assertEqual(p.stalls.threshold_ms, 250)
+            p.enable_stalls.set(False)
+            p.on_stall_toggle()
+            self.assertIsNone(p.stalls)
+            self.assertEqual(p.stalls_saved, 1)
+            record = json.loads(next(self.local.rglob("*.json")).read_text(encoding="utf-8"))
+            self.assertEqual(record["threshold_ms"], 100)
+            self.assertIs(p.tracker, tracker)
+            app.mouse.Listener.assert_called_once()
+            sampler.return_value.stop.assert_called_once()
+            tick.reset_mock()
+            send()
+            tick.assert_not_called()
+            p.stop_session()
+
+
+class PerformanceTests(unittest.TestCase):
+    def test_process_ranking_cpu_share_and_disk_rates(self):
+        sampler = app.PerformanceSampler()
+        sampler.logical_cpus = 4
+        ids = {"alpha:12": 12, "beta:14": 14}
+        metrics = {k: dict(zip(ids, v)) for k, v in {
+            "cpu_percent": (180, 30), "working_set_bytes": (500, 1000),
+            "io_read_Bps": (20, 3000), "io_write_Bps": (5, 0)}.items()}
+        def counters(pid):
+            if pid == 12:
+                return (101, 10 + step, 900 + step * 45, 30 + step * 21)
+            # Same PID, new process: never turn cumulative bytes into bogus rates.
+            return (201 + step, 10 + step, 5000, 30)
+        with patch.object(sampler, "_disk_counts", side_effect=counters):
+            step = 0
+            warm = sampler._process_rows(ids, metrics, warmed=False)
+            self.assertTrue(all(r["disk_read_Bps"] is None and r["cpu_percent"] is None
+                                for r in warm["processes"]))
+            step = 2
+            report = sampler._process_rows(ids, metrics, warmed=True)
+        a, b = report["processes"]
+        self.assertEqual((a["name"], a["cpu_percent"], a["disk_read_Bps"], a["disk_write_Bps"]),
+                         ("alpha", 45, 45, 21))
+        self.assertEqual(b["working_set_bytes"], 1000)
+        self.assertIsNone(b["disk_read_Bps"])
+        self.assertEqual(report["top_pids"]["working_set_bytes"], [14, 12])
+        self.assertEqual(report["top_pids"]["sampled_disk_Bps"], [12])
+
+    def test_incident_uses_nearby_samples_not_export_time(self):
+        sampler = app.PerformanceSampler()
+        sampler.state = "available"
+        sampler.stop_event.set()
+        sampler.samples.extend((t, {}) for t in (1, 2, 3, 4))
+        report = sampler.for_incident(2.75)
+        self.assertEqual([s["offset_from_stall_ms"] for s in report["samples"]], [-750, 250])
+        self.assertEqual(sampler.for_incident(10), {"status": "no_nearby_sample", "samples": []})
+
+
+class StallDetectionTests(unittest.TestCase):
+    def run_motion(self, gap, catch_up, follow, threshold=100, dropped=0):
+        detector = app.StallDetector(threshold, 0)
+        for i in range(21):
+            ts = i * .005
+            detector.observe(("move", 2*i, 0, ts), 0, ts, 0)
+        resumed = .1 + gap
+        for i in range(1 + follow):
+            ts = resumed + i * .005
+            detector.observe(("move", 40 + catch_up + 2*i, 0, ts), 0, ts, dropped)
+        return detector.finish(resumed + .3)
+
+    def test_only_corroborated_motion_gap_is_reported(self):
+        self.assertIsNone(self.run_motion(.120, 2, 12))     # normal stop, then restart
+        self.assertIsNone(self.run_motion(2.0, 800, 12))   # idle
+        self.assertIsNone(self.run_motion(.120, 48, 0))    # isolated cursor jump
+        self.assertIsNone(self.run_motion(.120, 48, 12, threshold=150))
+        self.assertIsNone(self.run_motion(.120, 48, 12, dropped=5))
+        record = self.run_motion(.120, 48, 12)
+        self.assertEqual(record["evidence"][0]["kind"], "motion_gap_with_catch_up")
+        self.assertAlmostEqual(record["evidence"][0]["duration_ms"], 120)
+        self.assertEqual(record["evidence"][0]["baseline_interval_ms"], 5)
+        self.assertTrue(any(b["offset_ms"] < 0 for b in record["timing_bins"]))
+        self.assertTrue(any(b["offset_ms"] > 0 for b in record["timing_bins"]))
+
+    def test_backlog_alone_is_not_a_stall_and_delayed_bursts_merge(self):
+        d = app.StallDetector(100, 0)
+        d.observe(("scroll", 0, 0, 0, 1, .5), 5, 1.5, 0)
+        self.assertIsNone(d.finish(2))
+        for ts, delay in [(2, 100), (2.01, 160)]:
+            d.observe(("scroll", 0, 0, 0, 1, ts), delay, ts, 0)
+        self.assertEqual(d.finish(2.3)["evidence"][0]["duration_ms"], 160)
+        d.observe(("scroll", 0, 0, 0, 1, 2.4), 160, 2.4, 0)
+        self.assertIsNone(d.finish(2.8))
+        d.reset_coverage(5)
+        d.observe(("move", 0, 0, 4.9), 160, 5, 0)
+        self.assertIsNone(d.finish(6))
 
 
 class ForegroundCoverageTests(unittest.TestCase):
