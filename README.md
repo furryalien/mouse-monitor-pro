@@ -44,23 +44,35 @@ to review previous incidents. No file is created for an uneventful session.
   moving in that direction. Simply stopping the mouse, starting again normally,
   or seeing Hz fall to zero does not trigger a snapshot.
 
-Each JSON groups nearby evidence and includes up to one second before and 250 ms
-after the trigger in 50 ms buckets: event counts, maximum Windows delivery delay,
-maximum wait in this monitor's queue, and the session's dropped-event count.
+Each JSON groups triggers within 250 ms and retains up to **30 seconds before
+and 5 seconds after** the trigger in 50 ms buckets: event counts, maximum Windows
+delivery delay, maximum wait in this monitor's queue, and the session's dropped-event
+count. Missing event bins do not mean zero input latency or prove an input interruption.
+The export worker waits for the post-window without blocking input or the UI;
+stopping capture saves available history immediately and marks incomplete windows.
+Threshold/coverage changes freeze incidents still being grouped at that boundary;
+changes during an already queued post-window are recorded as coverage boundaries.
+Completion requires the
+UI to have processed input through the post-window, not just elapsed wall time;
+an unresponsive UI or an export retention gap is reported as incomplete.
+Snapshots are compact JSON with a 2 MiB limit, compatible with the standalone viewer.
 Snapshots contain **no screenshot, absolute coordinates, window titles, or typed
 text**. A one-second cooldown and 100-snapshot session limit bound recording.
 Detection skips unavailable input coverage. A rendering-only freeze can go unseen;
 a snapshot records evidence of a possible hitch, not proof of a visible freeze.
 
-The JSON's **`performance.samples`** contains the closest available samples before
-and at/after the stall, each within two seconds. Sampling runs roughly once per
-second, off the input and UI threads, only while stall recording is enabled.
+The JSON's **`performance.samples`** contains all retained samples in the incident
+window, plus the first available rate interval spanning its end. Sampling runs
+roughly once per second, off the input and UI threads, only while stall recording is enabled.
 `offset_from_stall_ms` locates each sample relative to the event; `interval_ms` is
 the averaging window for rates. These averages can dilute a short spike and do
 not establish which process caused a stall.
 
-- `system`: total CPU utilization, used and available physical memory, and
-  physical-disk read/write throughput (bytes per second).
+- `system`: total and per-logical-processor CPU utilization (bounded to 256 cores),
+  used/available physical memory, committed memory and its limit, page-in read
+  operations and pages per second, physical-disk throughput, average read/write
+  latency and average disk queue length. Page-in operations are not a count of
+  hard faults. Unavailable counters stay `null`; latency alone does not identify a culprit.
 - `processes`: process name and PID, CPU percentage of the whole machine,
   resident memory (`working_set_bytes`), and read/write rates. `top_pids` ranks
   the five busiest processes by each metric, not just by CPU. No command
@@ -72,6 +84,32 @@ not establish which process caused a stall.
   inaccessible process may have `null` rates. Missing data is not zero, and
   the original input incident is still saved if performance data is unavailable.
 
+New recordings always include the **monitor process**, even when it is outside
+the top rankings. `monitor_threads` records its UI, hook, sampler and export
+native thread IDs and CPU rates where available, including both whole-machine
+and single-core percentages with their own sampling intervals.
+
+**`monitor.health_samples`** retains UI timer lateness, time spent in the UI
+callback, input queue depth and oldest-event age, input-coverage state and listener
+liveness, sampled up to four times per second. Coverage changes are retained
+instead of erasing the preceding history. These measurements distinguish monitor
+backlog from an otherwise idle input stream, but do not replace a scheduling trace.
+Coverage intervals include detector/configuration resets as well as unavailable
+input; a boundary alone is not evidence that Windows or the device lost input.
+
+**`event_timings`** correlates the strongest triggering event of each evidence
+kind using an event ID, original Windows tick timestamp, hook receipt, enqueue and
+dequeue monotonic timestamps. The `clock` object provides a UTC/monotonic anchor
+and its measurement uncertainty. Windows tick timestamps wrap; they are not UTC.
+These records do not contain coordinates, button names or typed input.
+
+**`session_context`** records the app version and source/executable SHA-256,
+Windows build, Python version/architecture, logical processor count and settings
+at recording start (exports, display mode, skin, opacity and click-through).
+It does not retain source paths, usernames, window contents or command lines.
+Detailed stacks, context-switch/driver traces and GPU tracing remain external
+WPR/WPA investigations, not continuously enabled app collection.
+
 ### View and triage a recording
 
 From this checkout, run `py -3 stall_viewer.py "C:\path\to\stall_recording.json"`.
@@ -81,6 +119,16 @@ monitor. The chart separates Windows delivery from the monitor's queue and
 marks the trigger at 0 ms. The resource section shows each sample's offset,
 averaging window, system counters and selected processes. High CPU is a lead,
 not a root-cause verdict.
+
+Both the report and `--summary` include **possible causes and next steps** for
+CPU contention, memory pressure/paging, monitor queue backlog, Windows input
+delivery, device/connection interruptions and storage activity. Each lead shows
+its evidence and limits, with targeted WPR/WPA, Resource Monitor or device
+comparison steps. These are heuristics, not confirmed diagnoses: CPU must average
+at least 90% in an interval containing the trigger; memory needs at least 90%
+used and at most 512 MiB available in a sample within two seconds. A 50 MiB/s
+physical-disk activity floor filters incidental I/O, not slow-storage failures
+or saturation. Missing samples prompt capture guidance instead of a guessed cause.
 
 Use `--summary` for text-only triage without creating a file or `--no-open` to
 generate a report without launching the browser. Reports contain process names
@@ -220,7 +268,8 @@ To launch as a normal desktop user even from an administrator terminal, run
 the GUI unelevated and returns immediately. On first run it creates `.venv`
 using Windows x64 Python 3.12 (`py -3.12`) and installs the hash-checked runtime
 requirements in a visible, unelevated setup window. Setup retries after a
-failure and runs again if `requirements.txt` changes; successful subsequent
+failure and runs again if `requirements.txt` changes; simultaneous setup attempts
+wait for each other. Setup errors stay visible until dismissed. Successful subsequent
 launches do not run pip. An already prepared environment using another supported
 Python version can also be used. It requires a running, non-elevated Explorer
 desktop and does not change execution policy. If the terminal was opened with

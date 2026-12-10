@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -27,11 +29,104 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("45% over the 800 ms", notes)
         self.assertIn("110.5 ms", notes)
         self.assertNotIn("CPU contention", notes)
+        ideas = dict((idea, (evidence, steps)) for idea, evidence, steps in viewer.investigation(self.data))
+        self.assertNotIn("Possible CPU contention", ideas)
+        self.assertIn("Possible monitor processing backlog", ideas)
+        self.assertIn("Resource cause remains undetermined", ideas)
         report = viewer.render(self.data, self.path.name)
         self.assertIn("&lt;test&amp;&gt;", report)
         self.assertNotIn("<test&>", report)
         self.assertIn('<rect class="delivery"', report)
         self.assertIn('<rect class="queue"', report)
+        self.assertIn("Possible causes and next steps", report)
+        self.assertIn("Next investigation steps", report)
+
+    def test_cpu_pressure_requires_a_valid_covering_measurement(self):
+        for offset, cpu, expected in [(50, 95, True), (-20, 100, False),
+                                      (50, None, False), (50, -1, False),
+                                      (50, 101, False), (50, True, False)]:
+            with self.subTest(offset=offset, cpu=cpu):
+                self.data["performance"] = {"samples": [{"offset_from_stall_ms": offset,
+                    "interval_ms": 1000, "system": {"cpu_percent": cpu}}]}
+                ideas = {idea: (evidence, steps) for idea, evidence, steps in viewer.investigation(self.read())}
+                self.assertEqual("Possible CPU contention" in ideas, expected)
+                if expected:
+                    evidence, steps = ideas["Possible CPU contention"]
+                    self.assertIn("95%", evidence)
+                    self.assertIn("not blaming", evidence)
+                    self.assertIn("runnable delays", steps)
+
+    def test_memory_lead_needs_nearby_high_use_and_low_available_ram(self):
+        for offset, used, available, expected in [
+                (50, 97, 128 * viewer.MIB, True), (-500, 97, 0, True),
+                (50, 97, 4 * 1024 * viewer.MIB, False), (50, 40, 128 * viewer.MIB, False),
+                (50, 97, None, False), (50, 97, -1, False), (2500, 97, 0, False)]:
+            with self.subTest(offset=offset, used=used, available=available):
+                self.data["performance"] = {"samples": [{"offset_from_stall_ms": offset,
+                    "interval_ms": None, "system": {"memory_used_percent": used,
+                        "memory_available_bytes": available}}]}
+                ideas = {idea: (evidence, steps) for idea, evidence, steps in viewer.investigation(self.read())}
+                self.assertEqual("Possible memory pressure / paging" in ideas, expected)
+                if expected:
+                    evidence, steps = ideas["Possible memory pressure / paging"]
+                    self.assertIn("point measurement", evidence)
+                    self.assertIn(f"{offset} ms", evidence)
+                    self.assertIn("hard faults", steps)
+
+    def test_storage_lead_uses_covering_physical_disk_not_process_io(self):
+        for offset, rate, expected in [(50, 100 * viewer.MIB, True),
+                                       (50, 50 * viewer.MIB - 1, False),
+                                       (50, 50 * viewer.MIB, True),
+                                       (50, 50 * viewer.MIB + 1, True),
+                                       (-50, 100 * viewer.MIB, False),
+                                       (50, None, False), (50, 0, False), (50, -1, False)]:
+            with self.subTest(offset=offset, rate=rate):
+                self.data["performance"] = {"samples": [{"offset_from_stall_ms": offset,
+                    "interval_ms": 1000, "system": {"disk_read_Bps": rate},
+                    "processes": [{"name": "network-only", "io_read_Bps": 200 * viewer.MIB}]}]}
+                ideas = {idea: (evidence, steps) for idea, evidence, steps in viewer.investigation(self.read())}
+                self.assertEqual("Storage I/O correlation lead (not proven saturation)" in ideas, expected)
+                if expected:
+                    evidence, steps = ideas["Storage I/O correlation lead (not proven saturation)"]
+                    self.assertIn("MiB/s / n/a", evidence)
+                    self.assertIn("Throughput alone", evidence)
+                    self.assertIn("50 MiB/s workload heuristic", evidence)
+                    self.assertIn("only part of the stall", evidence)
+                    self.assertIn("response times", steps)
+
+    def test_queue_backlog_uses_only_trigger_bin_and_motion_is_not_hardware_verdict(self):
+        self.data["timing_bins"] = [{"offset_ms": -100, "max_monitor_queue_ms": 500},
+                                    {"offset_ms": 0, "max_monitor_queue_ms": 0}]
+        self.data["evidence"] = [{"kind": "motion_gap_with_catch_up", "duration_ms": 150}]
+        ideas = {idea: (evidence, steps) for idea, evidence, steps in viewer.investigation(self.read())}
+        self.assertNotIn("Possible monitor processing backlog", ideas)
+        self.assertNotIn("Windows input delivery / scheduling lead", ideas)
+        evidence, steps = ideas["Interrupted input stream: connection or scheduling lead"]
+        self.assertIn("cannot distinguish", evidence)
+        self.assertIn("direct USB port", steps)
+        self.assertIn("one variable at a time", steps)
+
+    def test_summary_and_html_share_actionable_ideas_without_changing_snapshot(self):
+        self.data["performance"] = {"samples": [{"offset_from_stall_ms": 50,
+            "interval_ms": 1000, "system": {"cpu_percent": 95,
+                "memory_used_percent": 99, "memory_available_bytes": 64 * viewer.MIB},
+            "processes": [{"name": "<suspect&>", "pid": 4, "cpu_percent": 80}]}]}
+        d = self.read()
+        original = self.path.read_bytes()
+        report = viewer.render(d, self.path.name)
+        result = subprocess.run([sys.executable, str(Path(viewer.__file__)), str(self.path), "--summary"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for idea, evidence, steps in viewer.investigation(d):
+            self.assertIn(idea, report)
+            self.assertIn(idea, result.stdout)
+            self.assertIn(f"Next steps: {steps}", result.stdout)
+        self.assertIn("not confirmed root causes", result.stdout)
+        self.assertIn("&lt;suspect&amp;&gt;", report)
+        self.assertNotIn("<suspect&>", report)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        self.assertEqual(d, self.data)
 
     def test_older_capture_no_performance_or_bins_and_no_overwrite(self):
         del self.data["timing_bins"]
@@ -41,6 +136,8 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("No resource samples", report)
         self.assertIn("No timing bins", report)
         self.assertIn("full post-trigger window", report)
+        self.assertIn("Resource cause remains undetermined", report)
+        self.assertIn("allow the sampler to warm up", report)
         first = viewer.save_report(self.path, report)
         second = viewer.save_report(self.path, "other")
         self.assertNotEqual(first, second)
@@ -51,3 +148,44 @@ class ViewerTests(unittest.TestCase):
         self.data["timing_bins"][0]["offset_ms"] = "not a timestamp"
         with self.assertRaisesRegex(ValueError, "offset"):
             self.read()
+
+    def test_extended_capture_health_chronology_and_resource_metrics_are_visible(self):
+        self.data.update(capture_window={"pre_ms": 30000, "post_ms": 5000,
+            "available_start_ms": -10000, "available_end_ms": 5000},
+            clock={"trigger_perf_counter_s": 100, "perf_counter_anchor_s": 90,
+                   "utc_anchor": "2026-01-01T00:00:00+00:00", "anchor_uncertainty_ms": .01},
+            session_context={"app_version": "3.1.1", "artifact_sha256": "a" * 64,
+                             "settings": {"display_mode": "<overlay>"}},
+            monitor={"pid": 42, "thread_ids": {"ui": 10}, "health_samples": [
+                {"offset_from_stall_ms": 20, "ui_lateness_ms": 2600, "ui_work_ms": 5,
+                 "queue_depth": 7, "oldest_queued_age_ms": 2600, "input_coverage": "available",
+                 "listener_alive": True}], "coverage_changes": []},
+            event_timings=[{"event_id": 9, "input_type": "click", "windows_event_tick_ms": 2**32-80,
+                "hook_tick_ms": 40, "hook_perf_counter_s": 99.999, "enqueue_perf_counter_s": 100,
+                "dequeue_perf_counter_s": 102.6, "delivery_ms": 120, "queue_wait_ms": 2600}])
+        self.data["performance"] = {"samples": [{"offset_from_stall_ms": 500,
+            "interval_ms": 1000, "system": {"cpu_percent": 30, "committed_bytes": 5 * viewer.MIB,
+                "commit_limit_bytes": 10 * viewer.MIB, "page_reads_per_sec": 2,
+                "disk_read_latency_ms": 120, "per_core_cpu_percent": {"0,0": 100}},
+            "monitor_threads": [{"role": "ui", "tid": 10, "cpu_percent_one_core": 5}],
+            "processes": [{"name": "python", "pid": 42, "is_monitor": True}]}]}
+        d = self.read()
+        notes = " ".join(viewer.triage(d))
+        self.assertIn("Captured window", notes)
+        self.assertIn("2,600 ms", notes)
+        self.assertIn("Correlated event 9", notes)
+        report = viewer.render(d, self.path.name)
+        for detail in ("Correlated triggering events", "UI heartbeat and input queue history",
+                       "Per-logical-processor CPU", "Disk read latency (ms)", "Page reads /s",
+                       "python (monitor)", "Monitor thread CPU", "a" * 64):
+            self.assertIn(detail, report)
+        self.assertIn("&lt;overlay&gt;", report)
+        self.assertNotIn("<overlay>", report)
+
+    def test_malformed_optional_diagnostic_containers_are_rejected(self):
+        for key in ("clock", "capture_window", "monitor", "session_context"):
+            with self.subTest(key=key):
+                self.data[key] = []
+                with self.assertRaisesRegex(ValueError, key):
+                    self.read()
+                del self.data[key]

@@ -11,6 +11,7 @@ from string import Template
 
 LIMIT = 2 * 1024 * 1024
 MIB = 1024 ** 2
+DISK_ACTIVITY_BPS = 50 * MIB
 
 
 def number(value):
@@ -66,6 +67,19 @@ def load(path):
         if not isinstance(s.get("system", {}), dict) or number(s.get("offset_from_stall_ms")) is None:
             raise ValueError("Invalid performance sample")
         rows(s, "processes")
+        rows(s, "monitor_threads")
+        if not isinstance(s.get("system", {}).get("per_core_cpu_percent", {}), dict):
+            raise ValueError("per_core_cpu_percent must be an object")
+    for key in ("clock", "capture_window", "monitor", "session_context"):
+        if not isinstance(data.get(key, {}), dict):
+            raise ValueError(f"{key} must be an object")
+    monitor = data.get("monitor", {})
+    rows(monitor, "health_samples")
+    rows(monitor, "coverage_changes")
+    rows(data, "event_timings")
+    if not isinstance(monitor.get("thread_ids", {}), dict) or not isinstance(
+            data.get("session_context", {}).get("settings", {}), dict):
+        raise ValueError("Invalid monitor threads or session settings")
     return data
 
 
@@ -84,19 +98,123 @@ def overlaps(s):
     return width is not None and width > 0 and end - width <= 0 <= end
 
 
+def trigger_bin(d):
+    return next((b for b in d.get("timing_bins", [])
+                 if b["offset_ms"] <= 0 < b["offset_ms"] + d["bin_width_ms"]), {})
+
+
+def covering_cpu_sample(d):
+    samples = [s for s in d.get("performance", {}).get("samples", []) if overlaps(s)
+               and (cpu := number(s.get("system", {}).get("cpu_percent"))) is not None
+               and 0 <= cpu <= 100]
+    return min(samples, key=lambda s: abs(s["offset_from_stall_ms"]), default=None)
+
+
+def investigation(d):
+    """Return heuristic leads with their evidence limits and a discriminating next step."""
+    ideas = []
+    sample = covering_cpu_sample(d)
+    cpu_pressure = sample is not None and sample["system"]["cpu_percent"] >= 90
+    if cpu_pressure:
+        ideas.append(("Possible CPU contention",
+            f"System CPU averaged {fmt(sample['system']['cpu_percent'], '%')} over a "
+            f"{fmt(sample['interval_ms'], ' ms')} interval containing the trigger; "
+            "the interval may cover only part of the stall. "
+            "This supports investigating scheduling pressure, not blaming the highest-CPU process.",
+            "Compare the highest recorded CPU processes across multiple stalls. Capture Windows Performance "
+            "Recorder (WPR) CPU usage and inspect execution, runnable delays and thread waits in Windows "
+            "Performance Analyzer (WPA) at the saved UTC trigger time."))
+
+    samples = d.get("performance", {}).get("samples", [])
+    memory_samples = [s for s in samples if abs(s["offset_from_stall_ms"]) <= 2000
+                      and (used := number(s.get("system", {}).get("memory_used_percent"))) is not None
+                      and 0 <= used <= 100
+                      and (available := number(s["system"].get("memory_available_bytes"))) is not None
+                      and available >= 0]
+    memory = min(memory_samples, key=lambda s: abs(s["offset_from_stall_ms"]), default=None)
+    memory_pressure = (memory is not None and memory["system"]["memory_used_percent"] >= 90
+                       and memory["system"]["memory_available_bytes"] <= 512 * MIB)
+    if memory_pressure:
+        ideas.append(("Possible memory pressure / paging",
+            f"RAM was {fmt(memory['system']['memory_used_percent'], '%')} used with "
+            f"{fmt(memory['system']['memory_available_bytes'], ' MiB', MIB)} available at "
+            f"{fmt(memory['offset_from_stall_ms'], ' ms')} relative to the trigger. This is a nearby "
+            "point measurement, not an average at the trigger; this alone does not establish paging or a leak.",
+            "Inspect recorded committed memory and page-in counters where available, and check hard faults "
+            "in Resource Monitor while reproducing. In a WPR/WPA trace, "
+            "correlate hard faults and storage latency with the stall. Compare working sets over time; "
+            "the largest recorded working set alone does not identify a leak or culprit."))
+
+    wait = number(trigger_bin(d).get("max_monitor_queue_ms"))
+    if wait is not None and wait >= d["threshold_ms"]:
+        ideas.append(("Possible monitor processing backlog",
+            f"The monitor queue peaked at {fmt(wait, ' ms')} in the trigger bin. This wait is after hook "
+            "delivery and may reflect monitor work or scheduling; it does not measure another app's responsiveness.",
+            "Repeat with optional CSV and heatmap exports disabled, changing one setting at a time. "
+            "Use WPR/WPA CPU scheduling and thread stacks to distinguish monitor processing work from "
+            "time its processing thread could not run. Do not add queue and delivery bin maxima."))
+
+    delayed = [e for e in d["evidence"] if e.get("kind") == "delayed_windows_input"]
+    if delayed:
+        ideas.append(("Windows input delivery / scheduling lead",
+            f"Windows input arrived up to {fmt(max(e['duration_ms'] for e in delayed), ' ms')} late "
+            "according to its timestamp. This is approximate delivery delay, not hardware latency "
+            "or proof that the app under the pointer froze.",
+            "Reproduce while recording WPR CPU activity; in WPA inspect thread scheduling and driver "
+            "DPC/ISR execution around the UTC trigger. Check whether other apps and input devices pause "
+            "at the same time. If only one app freezes, investigate that app's UI/rendering thread separately."))
+
+    motion = [e for e in d["evidence"] if e.get("kind") == "motion_gap_with_catch_up"]
+    if motion:
+        ideas.append(("Interrupted input stream: connection or scheduling lead",
+            f"Movement had a {fmt(max(e['duration_ms'] for e in motion), ' ms')} gap followed by catch-up. "
+            "The snapshot cannot distinguish mouse/USB/wireless interruption from host or hook scheduling delay.",
+            "Compare another mouse, a direct USB port instead of a hub, and a wired connection if applicable, "
+            "changing one variable at a time. If the problem persists, collect WPR/WPA CPU and DPC/ISR "
+            "evidence before attributing it to a device or driver."))
+
+    disk_samples = [s for s in samples if overlaps(s) and sum(
+        rate for key in ("disk_read_Bps", "disk_write_Bps")
+        if (rate := number(s.get("system", {}).get(key))) is not None and rate >= 0) >= DISK_ACTIVITY_BPS]
+    disk = min(disk_samples, key=lambda s: abs(s["offset_from_stall_ms"]), default=None)
+    if disk is not None:
+        ideas.append(("Storage I/O correlation lead (not proven saturation)",
+            f"Physical disk read/write averaged {fmt(disk['system'].get('disk_read_Bps'), ' MiB/s', MIB)} / "
+            f"{fmt(disk['system'].get('disk_write_Bps'), ' MiB/s', MIB)} over a "
+            f"{fmt(disk['interval_ms'], ' ms')} interval containing the trigger; the interval may cover "
+            "only part of the stall. Recorded throughput met a 50 MiB/s workload heuristic to filter "
+            "small background I/O, not a saturation threshold. Throughput alone "
+            "does not establish storage latency, a queue or a bottleneck; process I/O can include non-disk activity.",
+            "Check disk response times and queue lengths in Resource Monitor. Capture disk/file I/O in WPR "
+            "and inspect service times and the affected process/thread in WPA at the stall. Correlate "
+            "per-process disk rates only with their own sampling intervals, not general I/O rankings."))
+
+    if not cpu_pressure and not memory_pressure:
+        if sample is None:
+            evidence = ("No measured system CPU averaging interval covers the trigger. Nearby or missing "
+                        "samples cannot establish the resource state at that instant.")
+            steps = ("Enable stall recording before reproducing, allow the sampler to warm up, and leave "
+                     "monitoring on through the post-trigger window. If samples remain unavailable, "
+                     "capture a WPR trace while reproducing.")
+        else:
+            evidence = ("The recorded averages do not establish high system-wide CPU use or nearby low "
+                        "available RAM. Low total CPU does not rule out a busy core, a short spike, "
+                        "a blocked thread, driver delays or a rendering-only freeze.")
+            steps = ("Compare several stalls and note whether all apps or only one app pause. Capture a "
+                     "WPR trace with CPU scheduling and DPC/ISR activity; inspect per-core load and "
+                     "the affected app's thread waits in WPA rather than ruling out contention from total CPU.")
+        ideas.append(("Resource cause remains undetermined", evidence, steps))
+    return ideas
+
+
 def triage(d):
     notes = [signal(e) for e in d["evidence"]]
-    bins = d.get("timing_bins", [])
-    trigger = next((b for b in bins if b["offset_ms"] <= 0 < b["offset_ms"] + d["bin_width_ms"]), {})
-    wait = number(trigger.get("max_monitor_queue_ms"))
+    wait = number(trigger_bin(d).get("max_monitor_queue_ms"))
     if wait is not None:
         notes.append(f"The monitor's own queue peaked at {fmt(wait, ' ms')} in the trigger bin. "
                      "This is measured after hook delivery; do not add the two bin maxima as end-to-end latency.")
-    perf = d.get("performance", {})
-    samples = perf.get("samples", [])
-    covering = [s for s in samples if overlaps(s) and number(s.get("system", {}).get("cpu_percent")) is not None]
-    if covering:
-        s = min(covering, key=lambda v: abs(v["offset_from_stall_ms"]))
+    s = covering_cpu_sample(d)
+    if s is not None:
         cpu = s["system"]["cpu_percent"]
         note = (f"System CPU averaged {fmt(cpu, '%')} over the {fmt(s['interval_ms'], ' ms')} "
                 f"interval containing the trigger.")
@@ -116,6 +234,35 @@ def triage(d):
         notes.append("Capture ended before the full post-trigger window was collected.")
     if number(d.get("monitor_drops_session_total")):
         notes.append("The monitor dropped events during this session; the counter is not specific to this stall.")
+    window = d.get("capture_window", {})
+    if window:
+        if window.get("input_coverage_complete") is False:
+            notes.append("Input coverage gaps intersect this capture; see the coverage intervals. "
+                         "A later UI recovery does not restore discarded input history.")
+        notes.append(f"Captured window: {fmt(window.get('available_start_ms'), ' ms')} to "
+                     f"{fmt(window.get('available_end_ms'), ' ms')} relative to trigger; requested "
+                     f"{fmt(window.get('pre_ms'), ' ms')} before and {fmt(window.get('post_ms'), ' ms')} after.")
+        if window.get("history_truncated"):
+            notes.append("Some post-trigger history aged out before export. The early history was retained, "
+                         "but later fragments must not be treated as a continuous complete window.")
+    if d.get("performance", {}).get("history_truncated"):
+        notes.append("Resource history has a retention gap; early saved samples were preserved, "
+                     "but resource coverage is incomplete.")
+    monitor = d.get("monitor", {})
+    health = monitor.get("health_samples", [])
+    if health:
+        peaks = {key: max((n for h in health if (n := number(h.get(key))) is not None), default=None)
+                 for key in ("ui_lateness_ms", "ui_work_ms", "queue_depth", "oldest_queued_age_ms")}
+        notes.append(f"Monitor PID {fmt(monitor.get('pid'), digits=0)}: UI scheduling lateness peaked at "
+                     f"{fmt(peaks['ui_lateness_ms'], ' ms')}, UI work at {fmt(peaks['ui_work_ms'], ' ms')}; "
+                     f"queue depth {fmt(peaks['queue_depth'], digits=0)}, oldest queued event "
+                     f"{fmt(peaks['oldest_queued_age_ms'], ' ms')}. These peaks span the capture window, "
+                     "not necessarily the trigger. A heartbeat gap is not proof of missing hardware input.")
+    for event in d.get("event_timings", []):
+        notes.append(f"Correlated event {fmt(event.get('event_id'), digits=0)} "
+                     f"({text(event.get('input_type', 'unknown'))}): Windows delivery "
+                     f"{fmt(event.get('delivery_ms'), ' ms')}; enqueue-to-dequeue wait "
+                     f"{fmt(event.get('queue_wait_ms'), ' ms')}. Raw timestamps are retained for correlation.")
     return notes
 
 
@@ -159,6 +306,62 @@ def table(headers, records):
             "</tbody></table></div>")
 
 
+def diagnostics_section(d):
+    context, monitor, clock = (d.get(key, {}) for key in ("session_context", "monitor", "clock"))
+    if not any((context, monitor, clock, d.get("event_timings"))):
+        return "<p>No extended capture or monitor diagnostics were recorded.</p>"
+    settings = context.get("settings", {})
+    blocks = [table(["Session detail", "Recorded value"], [
+        ["App version / artifact", text(context.get("app_version", "n/a")) + " / " + text(context.get("artifact_kind", "n/a"))],
+        ["Artifact SHA-256", text(context.get("artifact_sha256") or "n/a")],
+        ["Windows build", text(context.get("os_version", "n/a"))],
+        ["Python version / machine / bits", " / ".join(text(context.get(k, "n/a"))
+            for k in ("python_version", "python_machine", "python_bits"))],
+        ["Logical CPUs / native architecture code", fmt(context.get("logical_cpu_count"), digits=0) + " / " +
+            fmt(context.get("native_processor_architecture_code"), digits=0)],
+        ["Settings at recording start", ", ".join(f"{text(k)}={text(v)}" for k, v in settings.items()) or "n/a"],
+        ["Monitor PID / native thread IDs", fmt(monitor.get("pid"), digits=0) + " / " +
+            ", ".join(f"{text(k)}={fmt(v, digits=0)}" for k, v in monitor.get("thread_ids", {}).items())],
+        ["UTC / monotonic anchor (s)", text(clock.get("utc_anchor", "n/a")) + " / " +
+            fmt(clock.get("perf_counter_anchor_s"), digits=6)],
+        ["Clock anchor uncertainty", fmt(clock.get("anchor_uncertainty_ms"), " ms", digits=4)],
+    ])]
+    events = d.get("event_timings", [])
+    trigger = number(clock.get("trigger_perf_counter_s"))
+    def relative(value):
+        n = number(value)
+        return fmt((n - trigger) * 1000, " ms", digits=3) if n is not None and trigger is not None else "n/a"
+    if events:
+        blocks.append("<h3>Correlated triggering events</h3><p>Hook, enqueue and dequeue offsets use the same "
+                      "monotonic clock relative to the trigger. Windows tick values are wrapping DWORD "
+                      "milliseconds, not UTC. Event IDs identify events within this listener session.</p>")
+        blocks.append(table(["Event / type", "Windows tick", "Hook tick", "Hook offset", "Enqueue offset",
+                             "Dequeue offset", "Delivery (ms)", "Queue (ms)", "Batch queue depth"], [
+            [fmt(e.get("event_id"), digits=0) + " / " + text(e.get("input_type", "unknown")),
+             fmt(e.get("windows_event_tick_ms"), digits=0), fmt(e.get("hook_tick_ms"), digits=0),
+             *[relative(e.get(k)) for k in ("hook_perf_counter_s", "enqueue_perf_counter_s", "dequeue_perf_counter_s")],
+             fmt(e.get("delivery_ms")), fmt(e.get("queue_wait_ms")), fmt(e.get("queue_depth_at_batch_start"), digits=0)]
+            for e in events]))
+    health = monitor.get("health_samples", [])
+    if health:
+        blocks.append("<details><summary>UI heartbeat and input queue history</summary><p>Sampled up to four "
+                      "times per second. Lateness is timer scheduling delay; UI work is time spent inside "
+                      "the callback. Peaks cover the preceding sampling interval. Queue measurements are "
+                      "taken at loop entry. No input events does not imply a broken input stream.</p>")
+        blocks.append(table(["Offset (ms)", "UI late (ms)", "UI work (ms)", "Queue depth", "Oldest age (ms)",
+                             "Coverage", "Listener alive"], [[fmt(h.get("offset_from_stall_ms")),
+            fmt(h.get("ui_lateness_ms")), fmt(h.get("ui_work_ms")), fmt(h.get("queue_depth"), digits=0),
+            fmt(h.get("oldest_queued_age_ms")), text(h.get("input_coverage", "unknown")),
+            text(h.get("listener_alive") if h.get("listener_alive") is not None else "unknown")] for h in health]))
+        blocks.append("</details>")
+    coverage = monitor.get("coverage_changes", [])
+    if coverage:
+        blocks.append(table(["Coverage gap start (ms)", "Change / gap end (ms)", "Reason", "Ongoing"],
+                            [[fmt(c.get("gap_start_offset_ms")), fmt(c.get("offset_from_stall_ms")),
+                              text(c.get("reason", "unknown")), text(c.get("ongoing", False))] for c in coverage]))
+    return "".join(blocks)
+
+
 def resource_section(d):
     perf = d.get("performance", {})
     samples = sorted(perf.get("samples", []), key=lambda s: s["offset_from_stall_ms"])
@@ -171,24 +374,49 @@ def resource_section(d):
         position = f"{fmt(abs(end), ' ms')} {'before' if end < 0 else 'after'} trigger" if end else "At trigger"
         window = (f"Rates averaged from {fmt(end-interval, ' ms')} to {fmt(end, ' ms')} relative to trigger"
                   if interval and interval > 0 else "Rate averaging interval unavailable")
-        blocks.append(f"<section><h3>{position}</h3><p>{window}. Collection: {fmt(s.get('collection_ms'), ' ms')}. "
+        tag = "section" if overlaps(s) else "details"
+        heading = f"<h3>{position}</h3>" if tag == "section" else f"<summary>{position}</summary>"
+        blocks.append(f"<{tag}>{heading}<p>{window}. Collection: {fmt(s.get('collection_ms'), ' ms')}. "
                       f"{'This interval includes the trigger.' if overlaps(s) else ''}</p>")
         blocks.append(table(["System CPU", "RAM used", "RAM available", "Disk read", "Disk write"],
                             [[fmt(system.get("cpu_percent"), "%"), fmt(system.get("memory_used_percent"), "%"),
                               fmt(system.get("memory_available_bytes"), " GiB", MIB*1024),
                               fmt(system.get("disk_read_Bps"), " MiB/s", MIB, 2),
                               fmt(system.get("disk_write_Bps"), " MiB/s", MIB, 2)]]))
+        if any(k in system for k in ("committed_bytes", "disk_read_latency_ms", "page_reads_per_sec")):
+            blocks.append(table(["Committed / limit GiB", "Page reads /s", "Pages input /s", "Disk read latency (ms)",
+                                 "Disk write latency (ms)", "Avg disk queue"], [[
+                fmt(system.get("committed_bytes"), divisor=MIB*1024) + " / " + fmt(system.get("commit_limit_bytes"), divisor=MIB*1024),
+                fmt(system.get("page_reads_per_sec")), fmt(system.get("pages_input_per_sec")),
+                fmt(system.get("disk_read_latency_ms")), fmt(system.get("disk_write_latency_ms")),
+                fmt(system.get("disk_queue_length"), digits=2)]]))
+            blocks.append("<p>Page reads are storage operations used to resolve hard page faults, not the "
+                          "number of faults. Latency and queue values are interval averages.</p>")
+        cores = system.get("per_core_cpu_percent", {})
+        if cores:
+            blocks.append("<details><summary>Per-logical-processor CPU</summary>" + table(["Processor group, index", "CPU %"],
+                [[text(name), fmt(cpu, "%")] for name, cpu in cores.items()]) + "</details>")
+        if system.get("per_core_truncated"):
+            blocks.append("<p>Per-core counters were truncated to the recorder's bounded limit.</p>")
+        threads = s.get("monitor_threads", [])
+        if threads:
+            blocks.append(f"<h4>Monitor thread CPU</h4><p>Collected {fmt(s.get('monitor_threads_collection_offset_ms'), ' ms')} "
+                          "after the sample timestamp. Each thread has its own rate interval.</p>")
+            blocks.append(table(["Role", "Native TID", "CPU % machine", "CPU % one core", "Interval (ms)", "Status"], [[
+                text(t.get("role", "unknown")), fmt(t.get("tid"), digits=0), fmt(t.get("cpu_percent")),
+                fmt(t.get("cpu_percent_one_core")), fmt(t.get("interval_ms")), text(t.get("status", "unknown"))] for t in threads]))
         procs = sorted(s.get("processes", []), key=lambda p: (number(p.get("cpu_percent")) is None,
                        -(number(p.get("cpu_percent")) or 0)))
         blocks.append(f"<h4>Selected processes &middot; {len(procs)} shown / {fmt(s.get('observed_process_count'), digits=0)} observed</h4>")
         blocks.append(table(["Process", "PID", "CPU %", "RAM MiB", "Disk read MiB/s", "Disk write MiB/s",
-                             "I/O read MiB/s", "I/O write MiB/s"],
-                            [[text(p.get("name", "unknown")), fmt(p.get("pid"), digits=0),
+                             "I/O read MiB/s", "I/O write MiB/s", "Counter status"],
+                            [[text(p.get("name", "unknown")) + (" (monitor)" if p.get("is_monitor") else ""), fmt(p.get("pid"), digits=0),
                               fmt(p.get("cpu_percent"), digits=2), fmt(p.get("working_set_bytes"), divisor=MIB),
                               *[fmt(p.get(k), divisor=MIB, digits=3) for k in
-                                ("disk_read_Bps", "disk_write_Bps", "io_read_Bps", "io_write_Bps")]]
+                                ("disk_read_Bps", "disk_write_Bps", "io_read_Bps", "io_write_Bps")],
+                              text(p.get("status", "sampled; n/a fields unavailable"))]
                              for p in procs]) if procs else "<p>No per-process counters available.</p>")
-        blocks.append("</section>")
+        blocks.append(f"</{tag}>")
     return "".join(blocks)
 
 
@@ -198,7 +426,10 @@ def render(d, source):
     return template.substitute(source=escape(source), timestamp=escape(d["event_utc"]),
         peak=fmt(max(e["duration_ms"] for e in d["evidence"]), " ms"),
         threshold=fmt(d["threshold_ms"], " ms"), drops=fmt(d.get("monitor_drops_session_total"), digits=0),
-        findings="".join(f"<li>{escape(n)}</li>" for n in triage(d)), chart=timeline(d),
+        findings="".join(f"<li>{escape(n)}</li>" for n in triage(d)),
+        investigation=table(["Possible cause / lead", "Evidence and limits", "Next investigation steps"], investigation(d)),
+        diagnostics=diagnostics_section(d),
+        chart=timeline(d),
         bins=table(["Bin start (ms)", "Events", "Windows delivery (ms)", "Monitor queue (ms)"],
                    [[fmt(b["offset_ms"]), fmt(b.get("events"), digits=0), fmt(b.get("max_delivery_ms")),
                      fmt(b.get("max_monitor_queue_ms"))] for b in bins]),
@@ -229,6 +460,9 @@ def main():
         d = load(args.snapshot)
         if args.summary:
             print(d["event_utc"], *triage(d), sep="\n")
+            print("\nInvestigation ideas (heuristic leads, not confirmed root causes):")
+            for idea, evidence, steps in investigation(d):
+                print(f"\n{idea}\n  Evidence and limits: {evidence}\n  Next steps: {steps}")
         else:
             path = save_report(args.snapshot, render(d, args.snapshot.name)).resolve()
             print(path)

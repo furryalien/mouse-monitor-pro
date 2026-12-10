@@ -1,6 +1,6 @@
 """Exercise the user launcher without starting the GUI or capturing input."""
-import json
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -27,8 +27,9 @@ class UserLauncherTests(unittest.TestCase):
                 (python.parent / 'python.exe').touch()
             requirements = root / 'requirements.txt'
             requirements.write_text('# test requirements\n')
-            (root / '.venv' / 'mouse-monitor-requirements.sha256').write_text(
-                'outdated' if stale else hashlib.sha256(requirements.read_bytes()).hexdigest())
+            if missing != "stamp":
+                (root / '.venv' / 'mouse-monitor-requirements.sha256').write_text(
+                    'outdated' if stale else hashlib.sha256(requirements.read_bytes()).hexdigest())
             if missing != "app":
                 (root / "mouse_info_app.py").touch()
             harness = r'''
@@ -77,14 +78,14 @@ function New-Object {
         self.assertEqual(result.stdout, "")
 
     def test_missing_environment_or_changed_requirements_starts_unelevated_setup(self):
-        for options in [{"missing": "python"}, {"stale": True}]:
+        for options in [{"missing": "python"}, {"missing": "stamp"}, {"stale": True}]:
             with self.subTest(options=options):
                 result, root, _ = self.run_launcher(**options)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 invocation = json.loads(result.stdout[result.stdout.index('['):])
                 self.assertEqual(Path(invocation[0]), Path(POWERSHELL))
                 self.assertEqual(invocation[1],
-                                 f'-NoProfile -NoExit -File "{root / LAUNCHER.name}" '
+                                 f'-NoProfile -File "{root / LAUNCHER.name}" '
                                  '-PrepareEnvironment')
                 self.assertEqual(invocation[2:], [str(root), 'open', 1])
 

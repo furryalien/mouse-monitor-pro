@@ -88,6 +88,11 @@ code{font:14px Consolas,"Courier New",monospace;overflow-wrap:anywhere}
 <h1>$peak input stall</h1><code>$timestamp &middot; $source</code></header>
 <article><h2>Triage</h2><p>Detection threshold: <b>$threshold</b> &middot; Events dropped in the session: <b>$drops</b></p>
 <ul>$findings</ul></article>
+<article><h2>Possible causes and next steps</h2>
+<p>These are heuristic investigation leads, not confirmed root causes. CPU and I/O rates average
+over longer intervals than many stalls; coincident activity alone cannot identify the cause.</p>
+$investigation</article>
+<article><h2>Capture and monitor diagnostics</h2>$diagnostics</article>
 <article><h2>Input timing</h2><p>Maximum delay per bin, in milliseconds.
 <b class="delivery">Windows delivery</b> is on the left; <b class="queue">monitor queue</b> is on the right.
 The dashed horizontal line is the detection threshold, not a queue alarm. Blank regions have no recorded bins.</p>

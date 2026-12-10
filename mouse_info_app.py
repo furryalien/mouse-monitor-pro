@@ -15,6 +15,8 @@ import pystray
 import csv
 import json
 import os
+import hashlib
+import platform
 import win32gui
 from datetime import datetime, timedelta, timezone
 from statistics import median
@@ -197,6 +199,29 @@ def foreground_input_notice(own_level):
 # молча, а события старше секунды для оверлея всё равно бесполезны.
 # 2000 -- примерно две секунды запаса при 1000 Гц.
 EVENT_QUEUE_MAXSIZE = 2000
+STALL_HISTORY_SECONDS = 30.0
+STALL_POST_SECONDS = 5.0
+STALL_RETENTION_SECONDS = 45.0
+STALL_SNAPSHOT_LIMIT = 2 * 1024 * 1024
+
+
+def stall_session_context(settings):
+    artifact = sys.executable if getattr(sys, "frozen", False) else __file__
+    try:
+        with open(artifact, "rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+    except OSError:
+        logging.exception("Could not identify the stall recorder artifact")
+        digest = None
+    native = win32api.GetNativeSystemInfo()
+    version = sys.getwindowsversion()
+    return {"app_version": APP_VERSION, "artifact_sha256": digest,
+            "artifact_kind": "executable" if getattr(sys, "frozen", False) else "source",
+            "os_version": f"{version.major}.{version.minor}.{version.build}",
+            "native_processor_architecture_code": native[0],
+            "python_version": platform.python_version(), "python_machine": platform.machine(),
+            "python_bits": ctypes.sizeof(ctypes.c_void_p) * 8,
+            "logical_cpu_count": os.cpu_count(), "settings": settings}
 
 
 class StallDetector:
@@ -208,8 +233,13 @@ class StallDetector:
     def __init__(self, threshold_ms, start):
         self.threshold_ms = threshold_ms
         self.start = self.valid_since = start
-        self.utc_start = datetime.now(timezone.utc)
-        self.bins = deque(maxlen=28)
+        before = time.perf_counter()
+        self.clock_utc = datetime.now(timezone.utc)
+        after = time.perf_counter()
+        self.clock_perf = (before + after) / 2
+        self.clock_uncertainty_ms = (after - before) * 500
+        self.utc_start = self.clock_utc - timedelta(seconds=self.clock_perf - start)
+        self.bins = deque(maxlen=int(STALL_RETENTION_SECONDS / self.BIN_SECONDS) + 2)
         self.moves = deque(maxlen=16)
         self.run_start = start
         self.candidate = self.incident = None
@@ -217,12 +247,121 @@ class StallDetector:
         self.quiet_until = start
         self.dropped = 0
         self.motion_valid_after = start
+        self.history_lock = threading.Lock()
+        self.history_changed = threading.Condition(self.history_lock)
+        self.ui_watermark = start
+        self.health = deque(maxlen=256)
+        self.coverage = deque(maxlen=256)
+        self.unavailable_since = None
+        self.recent_events = deque(maxlen=32)
+        self.event_sequence = 0
+        self.thread_ids = {"ui": threading.get_native_id()}
+        self.session_context = {}
+        self.next_health = start
+        self.health_lateness = self.health_duration = 0.0
+        self.closed = threading.Event()
+        self.closed_at = None
+        self.bins_floor = self.health_floor = self.coverage_floor = start
 
-    def reset_coverage(self, now):
+    def reset_coverage(self, now, reason="coverage_reset", *, unavailable=False, gap_start=None):
         self.moves.clear()
-        self.bins.clear()
         self.candidate = None
         self.valid_since = self.run_start = now
+        with self.history_lock:
+            since = min(now, self.ui_watermark, now if gap_start is None else gap_start)
+            changes = [(since, now, reason)]
+            if self.unavailable_since is not None:
+                changes.append((self.unavailable_since[0], now, self.unavailable_since[1]))
+            for change in changes:
+                if len(self.coverage) == self.coverage.maxlen:
+                    self.coverage_floor = max(self.coverage_floor, self.coverage[0][1])
+                self.coverage.append(change)
+            self.unavailable_since = (since, reason) if unavailable else None
+
+    def heartbeat(self, now, lateness_ms, duration_ms, queue_depth, oldest_age_ms, notice, listener_alive):
+        self.health_lateness = max(self.health_lateness, lateness_ms)
+        self.health_duration = max(self.health_duration, duration_ms)
+        if now < self.next_health:
+            return
+        entry = {"ui_lateness_ms": round(self.health_lateness, 2),
+                 "ui_work_ms": round(self.health_duration, 2),
+                 "queue_depth": queue_depth, "oldest_queued_age_ms": oldest_age_ms,
+                 "input_coverage": notice or "available", "listener_alive": listener_alive}
+        with self.history_lock:
+            if len(self.health) == self.health.maxlen:
+                self.health_floor = self.health[0][0]
+            self.health.append((now, entry))
+        self.next_health = now + .25
+        self.health_lateness = self.health_duration = 0.0
+
+    def close(self, now):
+        with self.history_changed:
+            self.closed_at = now
+            self.closed.set()
+            self.history_changed.notify_all()
+
+    def mark_ui_progress(self, now):
+        with self.history_changed:
+            self.ui_watermark = max(self.ui_watermark, now)
+            self.history_changed.notify_all()
+
+    def wait_for_ui(self, target):
+        with self.history_changed:
+            self.history_changed.wait_for(lambda: self.closed.is_set() or self.ui_watermark >= target,
+                timeout=max(0, target - time.perf_counter()) + 1.5)
+
+    def context(self, at, now=None):
+        end = time.perf_counter() if now is None else now
+        if self.closed_at is not None:
+            end = min(end, self.closed_at)
+        until = min(end, at + STALL_POST_SECONDS)
+        with self.history_lock:
+            bins = [dict(offset_ms=round((self.start + b["index"] * self.BIN_SECONDS - at) * 1000, 1),
+                         **{k: v for k, v in b.items() if k != "index"}) for b in self.bins
+                    if at - STALL_HISTORY_SECONDS <= self.start + b["index"] * self.BIN_SECONDS < until]
+            health = [dict(entry, offset_from_stall_ms=round((t - at) * 1000, 1))
+                      for t, entry in self.health if at - STALL_HISTORY_SECONDS <= t <= until]
+            intervals = [(since, t, reason, False) for since, t, reason in self.coverage]
+            if self.unavailable_since is not None:
+                since, reason = self.unavailable_since
+                intervals.append((since, end, reason, True))
+            intervals = [(since, t, reason, ongoing) for since, t, reason, ongoing in intervals
+                         if since <= until and t >= at - STALL_HISTORY_SECONDS]
+            coverage = [{"offset_from_stall_ms": round((t - at) * 1000, 1), "reason": reason,
+                         "gap_start_offset_ms": round((since - at) * 1000, 1), "ongoing": ongoing}
+                        for since, t, reason, ongoing in intervals]
+            first_post_gap = min((max(since, at) for since, t, _, _ in intervals if since < t and since < until and t > at),
+                                 default=until)
+            floor = max(self.bins_floor, self.health_floor, self.coverage_floor)
+            collected_until = min(until, self.ui_watermark, first_post_gap)
+        return {"timing_bins": bins, "post_window_complete": collected_until >= at + STALL_POST_SECONDS,
+                "capture_window": {"pre_ms": STALL_HISTORY_SECONDS * 1000, "post_ms": STALL_POST_SECONDS * 1000,
+                                   "available_start_ms": round((max(floor, at - STALL_HISTORY_SECONDS) - at) * 1000, 1),
+                                   "history_floor_ms": round((floor - at) * 1000, 1),
+                                   "input_coverage_complete": not any(since < t for since, t, _, _ in intervals),
+                                   "available_end_ms": round((collected_until - at) * 1000, 1),
+                                   "ui_collected_through_ms": round((self.ui_watermark - at) * 1000, 1)},
+                "clock": {"perf_counter_anchor_s": self.clock_perf, "utc_anchor": self.clock_utc.isoformat(),
+                          "trigger_perf_counter_s": at,
+                          "anchor_uncertainty_ms": self.clock_uncertainty_ms,
+                          "resolution_s": time.get_clock_info("perf_counter").resolution},
+                "monitor": {"pid": os.getpid(), "thread_ids": self.thread_ids.copy(),
+                            "queue_capacity": EVENT_QUEUE_MAXSIZE, "health_samples": health,
+                            "coverage_changes": coverage}, "session_context": self.session_context}
+
+    def chronology(self, at):
+        event = next((entry for entry in reversed(self.recent_events) if entry[0] == at), None)
+        if event is None:
+            return None
+        ts, now, kind, delivery, metadata, sequence, depth = event
+        metadata = metadata or {}
+        return {"event_id": metadata.get("event_id", sequence), "input_type": kind,
+                "windows_event_tick_ms": metadata.get("windows_event_tick_ms"),
+                "hook_tick_ms": metadata.get("hook_tick_ms"),
+                "hook_perf_counter_s": metadata.get("hook_perf_counter_s"),
+                "enqueue_perf_counter_s": ts, "dequeue_perf_counter_s": now,
+                "delivery_ms": delivery, "queue_wait_ms": round((now - ts) * 1000, 2),
+                "queue_depth_at_batch_start": depth}
 
     def _motion(self, ts, x, y):
         point = (ts, x, y)
@@ -260,24 +399,32 @@ class StallDetector:
                             "catch_up_distance_px": round(distance, 1)}
         return None
 
-    def observe(self, event, delivery_ms, now, dropped):
+    def observe(self, event, delivery_ms, now, dropped, metadata=None, queue_depth=None):
         ts = event[-1]
-        if ts < self.valid_since or (not self.incident and self.count >= self.LIMIT):
+        if ts < self.valid_since:
             return
         if dropped != self.dropped:
             self.moves.clear()
             self.candidate = None
             self.motion_valid_after = now + .05
             self.dropped = dropped
+        self.event_sequence += 1
+        self.recent_events.append((ts, now, event[0], delivery_ms, metadata, self.event_sequence, queue_depth))
         index = int((ts - self.start) / self.BIN_SECONDS)
-        if not self.bins or self.bins[-1]["index"] != index:
-            self.bins.append({"index": index, "events": 0, "max_delivery_ms": None,
-                              "max_monitor_queue_ms": 0})
-        bucket = self.bins[-1]
-        bucket["events"] += 1
-        bucket["max_monitor_queue_ms"] = max(bucket["max_monitor_queue_ms"], round((now - ts) * 1000, 1))
-        if delivery_ms is not None:
-            bucket["max_delivery_ms"] = max(bucket["max_delivery_ms"] or 0, delivery_ms)
+        with self.history_lock:
+            self.ui_watermark = max(self.ui_watermark, ts)
+            if not self.bins or self.bins[-1]["index"] != index:
+                if len(self.bins) == self.bins.maxlen:
+                    self.bins_floor = self.start + (self.bins[0]["index"] + 1) * self.BIN_SECONDS
+                self.bins.append({"index": index, "events": 0, "max_delivery_ms": None,
+                                  "max_monitor_queue_ms": 0})
+            bucket = self.bins[-1]
+            bucket["events"] += 1
+            bucket["max_monitor_queue_ms"] = max(bucket["max_monitor_queue_ms"], round((now - ts) * 1000, 1))
+            if delivery_ms is not None:
+                bucket["max_delivery_ms"] = max(bucket["max_delivery_ms"] or 0, delivery_ms)
+        if not self.incident and self.count >= self.LIMIT:
+            return
         hit = None
         if event[0] == "move" and ts >= self.motion_valid_after:
             hit = self._motion(ts, event[1], event[2])
@@ -293,28 +440,25 @@ class StallDetector:
                 key = evidence["kind"]
                 if key not in signals or evidence["duration_ms"] > signals[key]["duration_ms"]:
                     signals[key] = evidence
+                    self.incident[2][key] = self.chronology(at)
         elif at >= self.quiet_until and self.count < self.LIMIT:
-            self.incident = (at, {evidence["kind"]: evidence})
+            self.incident = (at, {evidence["kind"]: evidence}, {evidence["kind"]: self.chronology(at)})
             self.count += 1
             self.quiet_until = at + 1.0
 
     def finish(self, now, *, force=False):
         if not self.incident:
             return None
-        at, signals = self.incident
+        at, signals, events = self.incident
         if not force and now < at + self.POST_SECONDS:
             return None
         self.incident = None
-        context = []
-        for bucket in self.bins:
-            offset = round((self.start + bucket["index"] * self.BIN_SECONDS - at) * 1000, 1)
-            if -1000 <= offset < self.POST_SECONDS * 1000:
-                context.append({"offset_ms": offset, **{k: v for k, v in bucket.items() if k != "index"}})
         return {"format": 1, "event_utc": (self.utc_start + timedelta(seconds=at-self.start)).isoformat(),
                 "session_offset_ms": round((at-self.start)*1000, 1), "threshold_ms": self.threshold_ms,
                 "evidence": list(signals.values()), "monitor_drops_session_total": self.dropped,
-                "post_window_complete": now >= at + self.POST_SECONDS,
-                "bin_width_ms": 50, "timing_bins": context}
+                "capture_end_perf_counter_s": now if force else None,
+                "event_timings": [dict(value, kind=kind) for kind, value in events.items() if value is not None],
+                "bin_width_ms": 50, **self.context(at, now)}
 
 
 class PerformanceSampler:
@@ -325,16 +469,28 @@ class PerformanceSampler:
                         "io_read_Bps": "IO Read Bytes/sec", "io_write_Bps": "IO Write Bytes/sec"}
     SYSTEM_COUNTERS = {"cpu_percent": r"\Processor Information(_Total)\% Processor Time",
                        "disk_read_Bps": r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
-                       "disk_write_Bps": r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"}
+                       "disk_write_Bps": r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
+                       "disk_read_latency_ms": r"\PhysicalDisk(_Total)\Avg. Disk sec/Read",
+                       "disk_write_latency_ms": r"\PhysicalDisk(_Total)\Avg. Disk sec/Write",
+                       "disk_queue_length": r"\PhysicalDisk(_Total)\Avg. Disk Queue Length",
+                       "committed_bytes": r"\Memory\Committed Bytes",
+                       "commit_limit_bytes": r"\Memory\Commit Limit",
+                       "page_reads_per_sec": r"\Memory\Page Reads/sec",
+                       "pages_input_per_sec": r"\Memory\Pages Input/sec"}
+    MAX_CORES = 256
 
-    def __init__(self):
-        self.samples = deque(maxlen=8)
+    def __init__(self, monitor_threads=None):
+        self.samples = deque(maxlen=int(STALL_RETENTION_SECONDS) + 2)
         self.changed = threading.Condition()
         self.stop_event = threading.Event()
         self.state = "warming_up"
         self.disk_baseline = {}
         self.previous_instances = {}
         self.logical_cpus = os.cpu_count() or 1
+        self.monitor_pid = os.getpid()
+        self.monitor_threads = monitor_threads if monitor_threads is not None else {"ui": threading.get_native_id()}
+        self.thread_baseline = {}
+        self.history_floor = None
         self.disk_provider = None
         self.worker = threading.Thread(target=self._run, name="stall-performance", daemon=True)
 
@@ -359,8 +515,9 @@ class PerformanceSampler:
         if handle is not None:
             fmt = win32pdh.PDH_FMT_DOUBLE | win32pdh.PDH_FMT_NOCAP100
             try:
-                return (win32pdh.GetFormattedCounterArray(handle, fmt) if array else
-                        win32pdh.GetFormattedCounterValue(handle, fmt)[1])
+                value = (win32pdh.GetFormattedCounterArray(handle, fmt) if array else
+                         win32pdh.GetFormattedCounterValue(handle, fmt)[1])
+                return value if array or (math.isfinite(value) and value >= 0) else None
             except win32pdh.error:
                 pass  # Rate counters need two samples; individual providers can be disabled.
         return {} if array else None
@@ -407,10 +564,13 @@ class PerformanceSampler:
             row.update(disk_read_Bps=None, disk_write_Bps=None, disk_interval_ms=None)
             rows[pid] = row
         self.previous_instances = ids
+        observed_count = len(rows)
         rankings = {k: self._top(rows.values(), lambda r: r[k] or 0)
                     for k in ("cpu_percent", "working_set_bytes")}
         rankings["io_Bps"] = self._top(rows.values(), lambda r: (r["io_read_Bps"] or 0) + (r["io_write_Bps"] or 0))
         current = set().union(*rankings.values())
+        if self.monitor_pid in rows:
+            current.add(self.monitor_pid)
         new_baseline = {}
         for pid in (current | self.disk_baseline.keys()) & rows.keys():
             if self.stop_event.is_set():
@@ -431,10 +591,44 @@ class PerformanceSampler:
         self.disk_baseline = new_baseline
         rankings["sampled_disk_Bps"] = self._top(rows.values(), lambda r: (r["disk_read_Bps"] or 0) + (r["disk_write_Bps"] or 0))
         selected = dict.fromkeys(pid for group in rankings.values() for pid in group)
-        return {"observed_process_count": len(rows), "top_pids": rankings,
+        selected[self.monitor_pid] = None
+        if self.monitor_pid not in rows:
+            rows[self.monitor_pid] = {"pid": self.monitor_pid, "name": "MouseMonitorPro",
+                **{k: None for k in (*self.PROCESS_COUNTERS, "disk_read_Bps", "disk_write_Bps", "disk_interval_ms")},
+                "status": "process_counters_unavailable"}
+        rows[self.monitor_pid]["is_monitor"] = True
+        return {"observed_process_count": observed_count, "top_pids": rankings,
                 "processes": [rows[pid] for pid in selected]}
 
+    def _thread_rows(self, now):
+        result, baselines = [], {}
+        for role, tid in self.monitor_threads.copy().items():
+            row = {"role": role, "tid": tid, "cpu_percent": None, "cpu_percent_one_core": None,
+                   "interval_ms": None, "status": "warming_up"}
+            try:
+                handle = win32api.OpenThread(0x0800, False, tid)
+                try:
+                    times = win32process.GetThreadTimes(handle)
+                finally:
+                    handle.Close()
+            except pywintypes.error:
+                row["status"] = "thread_unavailable"
+            else:
+                total = (times["KernelTime"] + times["UserTime"]) / 10_000_000
+                baseline = self.thread_baseline.get(role)
+                baselines[role] = (tid, times["CreationTime"], now, total)
+                if (baseline is not None and baseline[:2] == (tid, times["CreationTime"])
+                        and 0 < now - baseline[2] <= 3 and total >= baseline[3]):
+                    cpu = min(100, 100 * (total - baseline[3]) / (now - baseline[2]))
+                    row.update(cpu_percent=round(cpu / self.logical_cpus, 2),
+                               cpu_percent_one_core=round(cpu, 2),
+                               interval_ms=round((now - baseline[2]) * 1000), status="available")
+            result.append(row)
+        self.thread_baseline = baselines
+        return result
+
     def _run(self):
+        self.monitor_threads["sampler"] = threading.get_native_id()
         try:
             pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
             try:
@@ -462,12 +656,22 @@ class PerformanceSampler:
                 ids = self._counter(query, prefix + "ID Process")
             counters = {k: self._counter(query, prefix + v) for k, v in self.PROCESS_COUNTERS.items()}
             system = {k: self._counter(query, v) for k, v in self.SYSTEM_COUNTERS.items()}
+            per_core = self._counter(query, r"\Processor Information(*)\% Processor Time")
             previous = None
             while not self.stop_event.is_set():
                 win32pdh.CollectQueryData(query)
                 end = time.perf_counter()
                 warmed = previous is not None and end - previous <= 3
                 totals = {k: self._value(h) if warmed else None for k, h in system.items()}
+                for key in ("disk_read_latency_ms", "disk_write_latency_ms"):
+                    if totals[key] is not None:
+                        totals[key] *= 1000
+                cores = self._value(per_core, True) if warmed else {}
+                names = sorted(name for name in cores if "_total" not in name.lower())
+                totals["per_core_cpu_percent"] = {name: (round(min(100, cores[name]), 2)
+                    if math.isfinite(cores[name]) and cores[name] >= 0 else None)
+                    for name in names[:self.MAX_CORES]}
+                totals["per_core_truncated"] = len(names) > self.MAX_CORES
                 try:
                     mem = win32api.GlobalMemoryStatusEx()
                     totals.update(memory_used_percent=mem["MemoryLoad"], memory_total_bytes=mem["TotalPhys"], memory_available_bytes=mem["AvailPhys"],
@@ -477,10 +681,15 @@ class PerformanceSampler:
                 sample = self._process_rows(self._value(ids, True),
                                             {k: self._value(h, True) for k, h in counters.items()}, warmed)
                 sample["system"] = totals
+                thread_time = time.perf_counter()
+                sample["monitor_threads"] = self._thread_rows(thread_time)
+                sample["monitor_threads_collection_offset_ms"] = round((thread_time - end) * 1000, 2)
                 sample["process_disk_provider_available"] = self.disk_provider is not None
                 sample["interval_ms"] = round((end - previous) * 1000) if warmed else None
                 sample["collection_ms"] = round((time.perf_counter() - end) * 1000)
                 with self.changed:
+                    if len(self.samples) == self.samples.maxlen:
+                        self.history_floor = self.samples[0][0]
                     self.samples.append((end, sample))
                     self.state = "available" if warmed else "warming_up"
                     self.changed.notify_all()
@@ -489,27 +698,73 @@ class PerformanceSampler:
         finally:
             win32pdh.CloseQuery(query)
 
-    def for_incident(self, at):
-        # Called on the export worker, never on the input or UI thread.
+    def for_incident(self, at, end=None):
+        # An explicit end freezes currently available history without waiting on the UI.
         with self.changed:
-            self.changed.wait_for(lambda: self.stop_event.is_set() or self.state == "provider_unavailable"
-                                  or (self.samples and self.samples[-1][0] >= at), timeout=1.5)
-            before = next(((t, s) for t, s in reversed(self.samples) if at - 2 <= t < at), None)
-            after = next(((t, s) for t, s in self.samples if at <= t <= at + 2), None)
-            samples = [dict(entry[1], offset_from_stall_ms=round((entry[0] - at) * 1000))
-                       for entry in (before, after) if entry is not None]
+            if end is None:
+                self.changed.wait_for(lambda: self.stop_event.is_set() or self.state == "provider_unavailable"
+                                      or (self.samples and self.samples[-1][0] >= at + STALL_POST_SECONDS),
+                                      timeout=max(0, at + STALL_POST_SECONDS - time.perf_counter()) + 1.5)
+            until = at + STALL_POST_SECONDS if end is None else min(end, at + STALL_POST_SECONDS)
+            samples = [dict(sample, offset_from_stall_ms=round((t - at) * 1000))
+                       for t, sample in self.samples if t >= at - STALL_HISTORY_SECONDS and
+                       (t <= until or
+                        (end is None and sample.get("interval_ms") is not None and 0 < sample["interval_ms"] <= 3000
+                         and t - sample["interval_ms"] / 1000 <= until))]
             state = self.state if self.state != "available" or samples else "no_nearby_sample"
-        return {"status": state, "samples": samples}
+            report = {"status": state, "samples": samples}
+            if self.history_floor is not None:
+                report["history_floor_ms"] = round((self.history_floor - at) * 1000)
+        return report
 
 
-def save_stall(snapshot, performance=None, event_time=None):
+def merge_time_rows(before, after, key):
+    return sorted({row[key]: row for row in [*before, *after]}.values(), key=lambda row: row[key])
+
+
+def save_stall(snapshot, performance=None, event_time=None, detector=None):
+    cutoff = snapshot.get("capture_end_perf_counter_s")
+    if detector is not None:
+        detector.thread_ids["export"] = threading.get_native_id()
+        if cutoff is None:
+            detector.wait_for_ui(event_time + STALL_POST_SECONDS)
     if performance is not None:
-        snapshot["performance"] = performance.for_incident(event_time)
+        initial = snapshot.get("performance", {})
+        current = performance.for_incident(event_time, end=cutoff) if cutoff is not None else performance.for_incident(event_time)
+        current["samples"] = merge_time_rows(initial.get("samples", []), current.get("samples", []), "offset_from_stall_ms")
+        if initial.get("samples") and current.get("history_floor_ms", -1e20) > initial["samples"][-1]["offset_from_stall_ms"]:
+            current["history_truncated"] = True
+        if current["samples"] and current["status"] == "no_nearby_sample":
+            current["status"] = "history_retained"
+        snapshot["performance"] = current
+    if detector is not None and cutoff is None:
+        current = detector.context(event_time)
+        initial_window = snapshot["capture_window"]
+        truncated = current["capture_window"]["history_floor_ms"] > initial_window["available_end_ms"]
+        current["timing_bins"] = merge_time_rows(snapshot["timing_bins"], current["timing_bins"], "offset_ms")
+        current["monitor"]["health_samples"] = merge_time_rows(snapshot["monitor"]["health_samples"],
+            current["monitor"]["health_samples"], "offset_from_stall_ms")
+        changes = [*snapshot["monitor"]["coverage_changes"], *current["monitor"]["coverage_changes"]]
+        current["monitor"]["coverage_changes"] = sorted(
+            {(c["gap_start_offset_ms"], c["reason"]): c for c in changes}.values(),
+            key=lambda c: c["offset_from_stall_ms"])
+        current["capture_window"]["available_start_ms"] = min(initial_window["available_start_ms"],
+            current["capture_window"]["available_start_ms"])
+        current["capture_window"]["history_truncated"] = truncated
+        if truncated:
+            current["capture_window"]["history_gap_ms"] = [initial_window["available_end_ms"],
+                min(current["capture_window"]["history_floor_ms"], STALL_POST_SECONDS * 1000)]
+            current["capture_window"]["available_end_ms"] = initial_window["available_end_ms"]
+        current["post_window_complete"] = current["post_window_complete"] and not truncated
+        snapshot.update(current)
+    payload = json.dumps(snapshot, separators=(",", ":"), allow_nan=False)
+    if len(payload.encode("utf-8")) + 1 > STALL_SNAPSHOT_LIMIT:
+        raise OSError("Stall snapshot exceeds the 2 MiB limit")
     directory = export_dir("stalls")
     stamp = datetime.fromisoformat(snapshot["event_utc"]).strftime("%Y%m%d_%H%M%S_%fZ")
     path = unique_path(directory, "stall_" + stamp, ".json")
-    with open(path, "x", encoding="utf-8") as out:
-        json.dump(snapshot, out, indent=2, allow_nan=False)
+    with open(path, "x", encoding="utf-8", newline="\n") as out:
+        out.write(payload)
         out.write("\n")
     return path
 
@@ -2348,6 +2603,7 @@ class MainControlPanel:
         self.stall_writes = deque()
         self.stalls_saved = 0
         self.stall_write_failed = False
+        self.ui_loop_due = None
         self.session_summary_enabled = False
         self.overlay_alpha = tk.DoubleVar(value=0.8)
         self.click_through = tk.BooleanVar(value=True)
@@ -2821,6 +3077,10 @@ class MainControlPanel:
         """Периодический цикл главного потока."""
         if self.shutting_down:
             return
+        loop_start = time.perf_counter() if self.stalls is not None else None
+        if loop_start is not None:
+            lateness = max(0, loop_start - (self.ui_loop_due or loop_start)) * 1000
+            depth, oldest = self.input_queue_health(loop_start)
         self.run_thread_commands()
         # Командой из фонового потока мог оказаться shutdown() -- это путь
         # выхода из трея. Тогда root уже уничтожен, и всё, что ниже, работает
@@ -2833,7 +3093,26 @@ class MainControlPanel:
             self.stop_session()
             self.log_status.config(text=self.tr()["listener_failed"])
         self.update_live_labels()
+        if self.stalls is not None and loop_start is not None:
+            end = time.perf_counter()
+            alive = self.listener.is_alive() if isinstance(self.listener, threading.Thread) else None
+            self.stalls.heartbeat(end, lateness, (end - loop_start) * 1000,
+                                  depth, oldest, self.input_notice, alive)
+            self.ui_loop_due = end + .01
+        else:
+            self.ui_loop_due = None
         self.root.after(10, self.process_queue_loop)
+
+    def input_queue_health(self, now):
+        # Queue has no public peek; take the same short lock its producers use.
+        with self.data_queue.mutex:
+            depth = len(self.data_queue.queue)
+            if not depth:
+                return 0, None
+            item = self.data_queue.queue[0]
+            if isinstance(item[0], tuple):
+                item = item[0]
+            return depth, round(max(0, now - item[-1]) * 1000, 2)
 
     def process_events(self, limit=None):
         """Разбор накопленных событий ввода.
@@ -2849,11 +3128,15 @@ class MainControlPanel:
             for _ in range(count if limit is None else min(count, limit)):
                 item = self.data_queue.get_nowait()
                 delivery_ms = None
+                metadata = None
                 if isinstance(item[0], tuple):
                     item, delivery_ms = item
+                    if isinstance(delivery_ms, dict):
+                        metadata = delivery_ms
+                        delivery_ms = metadata.get("delivery_ms")
                 if self.stalls and not self.input_notice:
                     self.flush_stall(item[-1])
-                    self.stalls.observe(item, delivery_ms, time.perf_counter(), self.dropped_events)
+                    self.stalls.observe(item, delivery_ms, time.perf_counter(), self.dropped_events, metadata, count)
                 etype = item[0]
                 self.total_events += 1
                 if self.session_started is not None:
@@ -2922,8 +3205,13 @@ class MainControlPanel:
         except queue.Empty:
             pass
         if self.stalls:
-            if self.data_queue.empty():
-                self.flush_stall(time.perf_counter())
+            with self.capture_lock:
+                now = time.perf_counter()
+                empty = self.data_queue.empty()
+                if empty:
+                    self.stalls.mark_ui_progress(now)
+            if empty:
+                self.flush_stall(now)
             self.collect_stall_writes()
 
     def flush_stall(self, now, *, force=False):
@@ -2931,10 +3219,13 @@ class MainControlPanel:
         if snapshot:
             snapshot["app_version"] = APP_VERSION
             duration = max(s["duration_ms"] for s in snapshot["evidence"])
-            event_time = self.stalls.start + snapshot["session_offset_ms"] / 1000
+            event_time = snapshot["clock"]["trigger_perf_counter_s"]
             self.stall_markers.append((event_time, duration))
             snapshot["session_offset_ms"] = round((event_time - self.session_perf0) * 1000, 1)
-            future = self.stall_writer.submit(save_stall, snapshot, self.stall_performance, event_time)
+            cutoff = snapshot.get("capture_end_perf_counter_s")
+            snapshot["performance"] = self.stall_performance.for_incident(
+                event_time, end=time.perf_counter() if cutoff is None else cutoff)
+            future = self.stall_writer.submit(save_stall, snapshot, self.stall_performance, event_time, self.stalls)
             self.stall_writes.append((future, duration))
 
     def collect_stall_writes(self):
@@ -2969,7 +3260,9 @@ class MainControlPanel:
         self.input_notice = foreground_input_notice(self.own_integrity)
         if self.stalls and (previous != self.input_notice or overdue > 5):
             self.flush_stall(now, force=True)
-            self.stalls.reset_coverage(now)
+            reason = self.input_notice or ("ui_coverage_gap" if overdue > 5 else "coverage_restored")
+            self.stalls.reset_coverage(now, reason, unavailable=bool(self.input_notice),
+                gap_start=now - overdue - .5 if now - overdue > 0 else now)
 
     def update_live_labels(self):
         """Затухание счётчиков и обновление меток. Только главный поток."""
@@ -3462,7 +3755,14 @@ class MainControlPanel:
             logging.exception("не удалось записать сводку сессии")
             return None
 
-    def on_mouse_move(self, x, y, injected=False, *, delivery_ms=None):
+    def enqueue_input(self, item, delivery_ms, timing):
+        try:
+            self.data_queue.put_nowait((item, timing) if timing is not None else
+                                      (item if delivery_ms is None else (item, delivery_ms)))
+        except queue.Full:
+            self.dropped_events += 1
+
+    def on_mouse_move(self, x, y, injected=False, *, delivery_ms=None, timing=None):
         """Исполняется ВНУТРИ низкоуровневого хука: ни Tk, ни блокировок,
         только постановка в очередь.
 
@@ -3475,34 +3775,20 @@ class MainControlPanel:
         if injected:
             self.injected_events += 1
             return
-        try:
-            item = ("move", x, y, time.perf_counter())
-            self.data_queue.put_nowait(item if delivery_ms is None else (item, delivery_ms))
-        except queue.Full:
-            # Единственный писатель счётчика -- этот поток, поэтому += корректен
-            # без блокировки; главный поток счётчик только читает.
-            self.dropped_events += 1
+        self.enqueue_input(("move", x, y, time.perf_counter()), delivery_ms, timing)
 
-    def on_click(self, x, y, button, pressed, injected=False, *, delivery_ms=None):
+    def on_click(self, x, y, button, pressed, injected=False, *, delivery_ms=None, timing=None):
         if injected:
             self.injected_events += 1
             return
-        try:
-            item = ("click", x, y, button, pressed, time.perf_counter())
-            self.data_queue.put_nowait(item if delivery_ms is None else (item, delivery_ms))
-        except queue.Full:
-            self.dropped_events += 1
+        self.enqueue_input(("click", x, y, button, pressed, time.perf_counter()), delivery_ms, timing)
 
-    def on_scroll(self, x, y, dx, dy, injected=False, *, delivery_ms=None):
+    def on_scroll(self, x, y, dx, dy, injected=False, *, delivery_ms=None, timing=None):
         """Тик колеса. Как и остальные обработчики -- только в очередь."""
         if injected:
             self.injected_events += 1
             return
-        try:
-            item = ("scroll", x, y, dx, dy, time.perf_counter())
-            self.data_queue.put_nowait(item if delivery_ms is None else (item, delivery_ms))
-        except queue.Full:
-            self.dropped_events += 1
+        self.enqueue_input(("scroll", x, y, dx, dy, time.perf_counter()), delivery_ms, timing)
 
     def update_info_display(self):
         t = self.tr()
@@ -3527,14 +3813,25 @@ class MainControlPanel:
             return
         token = object()
         delivery_ms = None
+        timing = None
+        event_sequence = 0
 
         def stamp(_msg, data):
             # MSLLHOOKSTRUCT.time and GetTickCount share the wrapping DWORD clock.
-            nonlocal delivery_ms
+            nonlocal delivery_ms, timing, event_sequence
             delivery_ms = None
-            if self.stalls is not None:
-                age = (win32api.GetTickCount() - data.time) & 0xffffffff
+            timing = None
+            detector = self.stalls
+            if detector is not None:
+                hook_time = time.perf_counter()
+                tick = win32api.GetTickCount()
+                age = (tick - data.time) & 0xffffffff
                 delivery_ms = age if age <= 5000 else None
+                event_sequence += 1
+                timing = {"event_id": event_sequence, "windows_event_tick_ms": data.time,
+                          "hook_tick_ms": tick, "hook_perf_counter_s": hook_time, "delivery_ms": delivery_ms}
+                if "hook" not in detector.thread_ids:
+                    detector.thread_ids["hook"] = threading.get_native_id()
             return True
 
         def for_this_session(callback):
@@ -3542,7 +3839,7 @@ class MainControlPanel:
                 with self.capture_lock:
                     if self.capture_token is not token:
                         return False  # pynput: stop this obsolete listener.
-                    return callback(*args, delivery_ms=delivery_ms)
+                    return callback(*args, delivery_ms=delivery_ms, timing=timing)
             return guarded
         self.listener = mouse.Listener(on_move=for_this_session(self.on_mouse_move),
                                        on_click=for_this_session(self.on_click),
@@ -3588,24 +3885,34 @@ class MainControlPanel:
             return
         now = time.perf_counter()
         self.flush_stall(now, force=True)  # Finish existing evidence with the old threshold.
-        self.stalls.reset_coverage(now)
+        self.stalls.reset_coverage(now, "threshold_changed")
         self.stalls.threshold_ms = int(self.stall_threshold.get())
         self.stall_status.set(self.tr()["stall_watching"].format(self.stalls.threshold_ms))
 
     def start_stall_recording(self):
+        context = stall_session_context({"csv_enabled": self.enable_logging.get(),
+            "heatmap_enabled": self.enable_heatmap.get(), "summary_enabled": self.enable_summary.get(),
+            "display_mode": self.position_mode, "skin": self.skin_var.get(),
+            "click_through": self.click_through.get(), "overlay_alpha": self.overlay_alpha.get()})
         now = time.perf_counter()
         self.stalls = StallDetector(int(self.stall_threshold.get()), now)
+        if self.input_notice:
+            self.stalls.reset_coverage(now, self.input_notice, unavailable=True)
+        self.stalls.session_context = context
+        self.ui_loop_due = None
         self.stalls.count = self.stall_incidents
         self.stalls.quiet_until = max(now, self.stall_quiet_until)
         self.stall_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stall-export")
-        self.stall_performance = PerformanceSampler()
+        self.stall_performance = PerformanceSampler(self.stalls.thread_ids)
         self.stall_performance.start()
         self.next_coverage_check = now
         self.refresh_coverage(now)
         self.stall_status.set(self.tr()["stall_watching"].format(self.stalls.threshold_ms))
 
     def stop_stall_recording(self):
-        self.flush_stall(time.perf_counter(), force=True)
+        now = time.perf_counter()
+        self.stalls.close(now)
+        self.flush_stall(now, force=True)
         self.stall_incidents = self.stalls.count
         self.stall_quiet_until = self.stalls.quiet_until
         self.stalls = None

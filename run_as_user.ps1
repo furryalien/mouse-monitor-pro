@@ -22,6 +22,11 @@ function Test-EnvironmentReady {
 $ready = Test-EnvironmentReady
 
 if ($PrepareEnvironment) {
+    trap {
+        Write-Error -ErrorRecord $_ -ErrorAction Continue
+        [void](Read-Host 'Setup failed. Press Enter to close this window')
+        exit 1
+    }
     $principal = [Security.Principal.WindowsPrincipal]::new(
         [Security.Principal.WindowsIdentity]::GetCurrent())
     if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -90,7 +95,6 @@ if ($ready) {
 } else {
     Write-Host 'Opening first-run setup as the desktop user. The app will launch when setup finishes.'
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    # Keep setup errors visible; successful setup explicitly exits its console.
-    $arguments = "-NoProfile -NoExit -File `"$PSCommandPath`" -PrepareEnvironment"
+    $arguments = "-NoProfile -File `"$PSCommandPath`" -PrepareEnvironment"
     $desktop.Document.Application.ShellExecute($powershell, $arguments, $PSScriptRoot, 'open', 1)
 }

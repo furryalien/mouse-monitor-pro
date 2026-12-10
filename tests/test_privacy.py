@@ -12,6 +12,9 @@ from unittest.mock import Mock, patch
 import mouse_info_app as app
 
 
+PROCESS_QUEUE_LOOP = app.MainControlPanel.process_queue_loop
+
+
 class PrivacyTests(unittest.TestCase):
     def setUp(self):
         stack = self.enterContext(ExitStack())
@@ -212,6 +215,18 @@ class PrivacyTests(unittest.TestCase):
         self.assertAlmostEqual((at - p.session_perf0) * 1000, record["session_offset_ms"], places=1)
         self.assertEqual(duration, 120)
         self.assertFalse(any(k in record["timing_bins"][0] for k in ("x", "y", "button")))
+        event = record["event_timings"][0]
+        self.assertEqual(event["windows_event_tick_ms"], 2**32 - 80)
+        self.assertEqual(event["hook_tick_ms"], 40)
+        self.assertEqual(event["delivery_ms"], 120)
+        self.assertLessEqual(event["hook_perf_counter_s"], event["enqueue_perf_counter_s"])
+        self.assertLessEqual(event["enqueue_perf_counter_s"], event["dequeue_perf_counter_s"])
+        self.assertFalse(any(k in event for k in ("x", "y", "button")))
+        self.assertEqual(record["monitor"]["pid"], os.getpid())
+        self.assertIn("hook", record["monitor"]["thread_ids"])
+        self.assertEqual(len(record["session_context"]["artifact_sha256"]), 64)
+        self.assertFalse(record["session_context"]["settings"]["csv_enabled"])
+        self.assertIn("utc_anchor", record["clock"])
 
     def test_live_stall_opt_in_and_threshold_do_not_restart_monitor(self):
         p = self.panel
@@ -257,6 +272,22 @@ class PrivacyTests(unittest.TestCase):
             tick.assert_not_called()
             p.stop_session()
 
+    def test_ui_loop_records_its_own_delay_work_and_oldest_queued_event(self):
+        p = self.panel
+        p.stalls = app.StallDetector(100, 10)
+        p.ui_loop_due = 11
+        p.data_queue.put((("move", 12345, 67890, 12), {"delivery_ms": 0}))
+        with patch.object(p, "process_events"), patch.object(p, "update_live_labels"), \
+                patch.object(app.threading, "Thread", Thread), \
+                patch.object(app.time, "perf_counter", side_effect=[13, 13.2]):
+            PROCESS_QUEUE_LOOP(p)
+        health = p.stalls.context(13, 13.2)["monitor"]["health_samples"][0]
+        self.assertEqual(health["ui_lateness_ms"], 2000)
+        self.assertEqual(health["ui_work_ms"], 200)
+        self.assertEqual(health["queue_depth"], 1)
+        self.assertEqual(health["oldest_queued_age_ms"], 1000)
+        p.stalls = None
+
 
 class StallGraphTests(unittest.TestCase):
     def test_histogram_uses_wall_time_and_distinguishes_zero_from_no_reading(self):
@@ -283,6 +314,7 @@ class PerformanceTests(unittest.TestCase):
     def test_process_ranking_cpu_share_and_disk_rates(self):
         sampler = app.PerformanceSampler()
         sampler.logical_cpus = 4
+        sampler.monitor_pid = 12
         ids = {"alpha:12": 12, "beta:14": 14}
         metrics = {k: dict(zip(ids, v)) for k, v in {
             "cpu_percent": (180, 30), "working_set_bytes": (500, 1000),
@@ -307,17 +339,228 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(report["top_pids"]["working_set_bytes"], [14, 12])
         self.assertEqual(report["top_pids"]["sampled_disk_Bps"], [12])
 
-    def test_incident_uses_nearby_samples_not_export_time(self):
+    def test_incident_retains_entire_window_not_just_nearest_two_samples(self):
         sampler = app.PerformanceSampler()
         sampler.state = "available"
         sampler.stop_event.set()
         sampler.samples.extend((t, {}) for t in (1, 2, 3, 4))
         report = sampler.for_incident(2.75)
-        self.assertEqual([s["offset_from_stall_ms"] for s in report["samples"]], [-750, 250])
-        self.assertEqual(sampler.for_incident(10), {"status": "no_nearby_sample", "samples": []})
+        self.assertEqual([s["offset_from_stall_ms"] for s in report["samples"]], [-1750, -750, 250, 1250])
+        self.assertEqual(sampler.for_incident(100), {"status": "no_nearby_sample", "samples": []})
+
+    def test_resource_window_keeps_boundary_interval_and_excludes_unrelated_samples(self):
+        sampler = app.PerformanceSampler()
+        sampler.state = "available"
+        sampler.stop_event.set()
+        sampler.samples.extend((t, {"interval_ms": 1000}) for t in (69, 70, 90, 100, 105, 105.5, 107))
+        self.assertEqual([s["offset_from_stall_ms"] for s in sampler.for_incident(100)["samples"]],
+                         [-30000, -10000, 0, 5000, 5500])
+
+    def test_monitor_process_is_retained_even_when_idle_or_pdh_cannot_see_it(self):
+        sampler = app.PerformanceSampler()
+        sampler.monitor_pid = 99
+        ids = {"busy:12": 12, "python:99": 99}
+        metrics = {k: {"busy:12": 100, "python:99": 0} for k in sampler.PROCESS_COUNTERS}
+        report = sampler._process_rows(ids, metrics, warmed=False)
+        self.assertEqual(report["observed_process_count"], 2)
+        own = next(p for p in report["processes"] if p["pid"] == 99)
+        self.assertTrue(own["is_monitor"])
+        report = sampler._process_rows({"busy:12": 12}, metrics, warmed=False)
+        self.assertEqual(report["observed_process_count"], 1)
+        own = next(p for p in report["processes"] if p["pid"] == 99)
+        self.assertEqual(own["status"], "process_counters_unavailable")
+        self.assertIsNone(own["cpu_percent"])
+
+    def test_thread_cpu_is_normalized_and_reused_thread_ids_do_not_generate_rates(self):
+        sampler = app.PerformanceSampler({"ui": 123})
+        sampler.logical_cpus = 4
+        handle = Mock()
+        with patch.object(app.win32api, "OpenThread", return_value=handle), \
+                patch.object(app.win32process, "GetThreadTimes") as times:
+            times.return_value = {"CreationTime": 1, "KernelTime": 0, "UserTime": 0}
+            self.assertIsNone(sampler._thread_rows(10)[0]["cpu_percent"])
+            times.return_value = {"CreationTime": 1, "KernelTime": 0, "UserTime": 5_000_000}
+            row = sampler._thread_rows(11)[0]
+            self.assertEqual(row["cpu_percent_one_core"], 50)
+            self.assertEqual(row["cpu_percent"], 12.5)
+            times.return_value = {"CreationTime": 2, "KernelTime": 0, "UserTime": 9_000_000}
+            self.assertIsNone(sampler._thread_rows(12)[0]["cpu_percent"])
+        self.assertEqual(handle.Close.call_count, 3)
 
 
 class StallDetectionTests(unittest.TestCase):
+    def test_maximum_bounded_capture_fits_viewer_and_oversize_export_is_explicit(self):
+        import stall_viewer
+        detector = app.StallDetector(100, 0)
+        for i in range(900):
+            ts = i * .05
+            detector.observe(("move", 0, 0, ts), 0, ts, 0)
+        detector.observe(("click", 12345, 67890, "left", True, 45), 200, 45.1, 0)
+        snapshot = detector.finish(45.4)
+        detector.mark_ui_progress(50)
+        detector.close(50)
+        sampler = app.PerformanceSampler()
+        sampler.state = "available"
+        sampler.stop_event.set()
+        system = {k: 123456789.123456 for k in sampler.SYSTEM_COUNTERS}
+        system["cpu_percent"] = 50
+        system["per_core_cpu_percent"] = {f"0,{i}": 99.99 for i in range(sampler.MAX_CORES)}
+        processes = [{"pid": i, "name": "p" * 128,
+            **{k: 123456789012345 for k in (*sampler.PROCESS_COUNTERS, "disk_read_Bps", "disk_write_Bps")}}
+            for i in range(1, sampler.TOP * 4 + 2)]
+        for ts in range(10, 52):
+            sampler.samples.append((ts, {"system": system, "processes": processes, "interval_ms": 1000,
+                                        "monitor_threads": []}))
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder):
+            path = Path(app.save_stall(snapshot, sampler, 45, detector))
+            self.assertLess(path.stat().st_size, stall_viewer.LIMIT)
+            loaded = stall_viewer.load(path)
+            self.assertGreater(len(loaded["performance"]["samples"]), 30)
+            self.assertTrue(loaded["post_window_complete"])
+            snapshot["session_context"] = {"oversize": "x" * stall_viewer.LIMIT}
+            detector.session_context = snapshot["session_context"]
+            with self.assertRaisesRegex(OSError, "2 MiB"):
+                app.save_stall(snapshot, sampler, 45, detector)
+            self.assertEqual(len(list(Path(folder).iterdir())), 1)
+
+            minimal = {"event_utc": snapshot["event_utc"]}
+            payload_bytes = len(json.dumps(minimal, separators=(",", ":")).encode("utf-8"))
+            with patch.object(app, "STALL_SNAPSHOT_LIMIT", payload_bytes):
+                with self.assertRaisesRegex(OSError, "2 MiB"):
+                    app.save_stall(minimal)
+            with patch.object(app, "STALL_SNAPSHOT_LIMIT", payload_bytes + 1):
+                boundary = Path(app.save_stall(minimal))
+                self.assertEqual(boundary.stat().st_size, payload_bytes + 1)
+
+    def test_long_history_post_capture_and_coverage_gaps_remain_distinct(self):
+        detector = app.StallDetector(100, 0)
+        for ts in range(1, 41):
+            detector.observe(("scroll", 0, 0, 0, 1, ts), 0, ts, 0)
+        detector.observe(("scroll", 0, 0, 0, 1, 40.1), 200, 40.2, 0)
+        snapshot = detector.finish(40.4)
+        self.assertFalse(snapshot["post_window_complete"])
+        self.assertLess(snapshot["timing_bins"][0]["offset_ms"], -29000)
+        detector.reset_coverage(41, "input_elevated")
+        detector.heartbeat(41, 500, 300, 7, 1000, "input_elevated", True)
+        detector.observe(("scroll", 0, 0, 0, 1, 44), 0, 44, 0)
+        detector.mark_ui_progress(45.2)
+        context = detector.context(40.1, 45.2)
+        self.assertFalse(context["post_window_complete"])
+        self.assertFalse(context["capture_window"]["input_coverage_complete"])
+        self.assertGreater(context["timing_bins"][-1]["offset_ms"], 3000)
+        self.assertEqual(context["monitor"]["health_samples"][0]["ui_lateness_ms"], 500)
+        self.assertEqual(context["monitor"]["coverage_changes"][0]["reason"], "input_elevated")
+        detector.close(44.5)
+        self.assertFalse(detector.context(40.1, 50)["post_window_complete"])
+
+    def test_completion_requires_ui_progress_not_just_elapsed_time(self):
+        detector = app.StallDetector(100, 0)
+        detector.observe(("click", 0, 0, "left", True, 10), 200, 10, 0)
+        detector.finish(10.3)
+        context = detector.context(10, 20)
+        self.assertFalse(context["post_window_complete"])
+        self.assertEqual(context["capture_window"]["available_end_ms"], 0)
+        detector.observe(("move", 1, 1, 14), 0, 20, 0)
+        self.assertTrue(any(b["offset_ms"] >= 4000 for b in detector.context(10, 20)["timing_bins"]))
+        detector.mark_ui_progress(20)
+        self.assertTrue(detector.context(10, 20)["post_window_complete"])
+
+    def test_late_ui_recovery_keeps_intersecting_gap_and_does_not_certify_discarded_input(self):
+        detector = app.StallDetector(100, 0)
+        detector.observe(("click", 0, 0, "left", True, 10), 200, 10, 0)
+        detector.mark_ui_progress(10.3)
+        detector.finish(10.3)
+        detector.reset_coverage(16.2, "ui_coverage_gap")
+        detector.observe(("move", 1, 1, 14), 0, 16.2, 0)
+        detector.mark_ui_progress(16.2)
+        context = detector.context(10, 16.2)
+        self.assertFalse(context["post_window_complete"])
+        self.assertFalse(context["capture_window"]["input_coverage_complete"])
+        self.assertEqual(context["capture_window"]["available_end_ms"], 300)
+        self.assertEqual(context["monitor"]["coverage_changes"][0]["offset_from_stall_ms"], 6200)
+        self.assertEqual(context["monitor"]["coverage_changes"][0]["gap_start_offset_ms"], 300)
+
+    def test_open_unavailable_coverage_is_retained_even_without_a_recent_transition(self):
+        detector = app.StallDetector(100, 0)
+        detector.observe(("click", 0, 0, "left", True, 10), 200, 10, 0)
+        detector.mark_ui_progress(10.3)
+        detector.reset_coverage(10.4, "elevated_window", unavailable=True)
+        detector.mark_ui_progress(15.2)
+        context = detector.context(10, 15.2)
+        self.assertFalse(context["post_window_complete"])
+        self.assertTrue(any(c["ongoing"] for c in context["monitor"]["coverage_changes"]))
+        detector.reset_coverage(16, "coverage_restored")
+        context = detector.context(10, 16)
+        self.assertFalse(context["post_window_complete"])
+        self.assertFalse(any(c["ongoing"] for c in context["monitor"]["coverage_changes"]))
+
+    def test_completed_gap_replaces_initial_ongoing_interval_during_export(self):
+        detector = app.StallDetector(100, 0)
+        detector.observe(("click", 0, 0, "left", True, 10), 200, 10, 0)
+        detector.mark_ui_progress(10.2)
+        detector.reset_coverage(10.3, "elevated_window", unavailable=True)
+        snapshot = detector.finish(10.4)
+        detector.mark_ui_progress(14)
+        detector.reset_coverage(14, "coverage_restored")
+        detector.mark_ui_progress(16)
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder):
+            result = json.loads(Path(app.save_stall(snapshot, event_time=10, detector=detector)).read_text())
+        self.assertFalse(result["post_window_complete"])
+        self.assertFalse(any(c["ongoing"] for c in result["monitor"]["coverage_changes"]))
+        self.assertTrue(any(c["reason"] == "elevated_window" and c["offset_from_stall_ms"] == 4000
+                            for c in result["monitor"]["coverage_changes"]))
+
+    def test_incident_limit_does_not_discard_last_incidents_post_history(self):
+        detector = app.StallDetector(100, 0)
+        detector.count = detector.LIMIT - 1
+        detector.observe(("click", 0, 0, "left", True, 10), 200, 10, 0)
+        detector.finish(10.3)
+        detector.observe(("move", 1, 1, 14), 200, 14, 0)
+        detector.mark_ui_progress(15)
+        context = detector.context(10, 15)
+        self.assertEqual(detector.count, detector.LIMIT)
+        self.assertIsNone(detector.incident)
+        self.assertTrue(any(b["offset_ms"] >= 4000 for b in context["timing_bins"]))
+        self.assertTrue(context["post_window_complete"])
+
+    def test_forced_finish_never_waits_or_merges_later_threshold_context(self):
+        detector = app.StallDetector(100, 0)
+        detector.observe(("click", 0, 0, "left", True, 10), 200, 10, 0)
+        detector.mark_ui_progress(10.2)
+        snapshot = detector.finish(10.2, force=True)
+        detector.reset_coverage(10.3, "threshold_changed")
+        detector.observe(("move", 1, 1, 14), 0, 14, 0)
+        detector.mark_ui_progress(20)
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(detector, "wait_for_ui") as wait:
+            result = json.loads(Path(app.save_stall(snapshot, event_time=10, detector=detector)).read_text())
+        wait.assert_not_called()
+        self.assertFalse(result["post_window_complete"])
+        self.assertEqual(result["capture_window"]["available_end_ms"], 200)
+        self.assertFalse(result["monitor"]["coverage_changes"])
+        self.assertFalse(any(b["offset_ms"] > 200 for b in result["timing_bins"]))
+
+    def test_slow_export_preserves_frozen_pre_history_and_marks_missing_post_history(self):
+        detector = app.StallDetector(100, 0)
+        for i in range(900):
+            ts = i * .05
+            detector.observe(("scroll", 0, 0, 0, 1, ts), 0, ts, 0)
+        detector.observe(("click", 0, 0, "left", True, 45), 200, 45, 0)
+        detector.mark_ui_progress(45.3)
+        snapshot = detector.finish(45.3)
+        first = snapshot["timing_bins"][0]["offset_ms"]
+        for i in range(1000):
+            ts = 55 + i * .1
+            detector.observe(("scroll", 0, 0, 0, 1, ts), 0, ts, 0)
+        detector.mark_ui_progress(155)
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder):
+            result = json.loads(Path(app.save_stall(snapshot, event_time=45, detector=detector)).read_text())
+        self.assertEqual(result["timing_bins"][0]["offset_ms"], first)
+        self.assertLessEqual(result["capture_window"]["available_start_ms"], -29000)
+        self.assertTrue(result["capture_window"]["history_truncated"])
+        self.assertFalse(result["post_window_complete"])
+        self.assertEqual(result["capture_window"]["available_end_ms"], 300)
+
     def run_motion(self, gap, catch_up, follow, threshold=100, dropped=0):
         detector = app.StallDetector(threshold, 0)
         for i in range(21):
