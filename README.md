@@ -215,6 +215,26 @@ hook-free regression tests, run `.\.venv\Scripts\python tests\run_all.py`.
 Only use `--interactive` or the standalone hardware probes on a dedicated test
 desktop: they can capture real input or move the pointer.
 
+To launch as a normal desktop user even from an administrator terminal, run
+`.\run_as_user.ps1`. It uses the signed-in desktop's Explorer process to start
+the GUI unelevated and returns immediately. On first run it creates `.venv`
+using Windows x64 Python 3.12 (`py -3.12`) and installs the hash-checked runtime
+requirements in a visible, unelevated setup window. Setup retries after a
+failure and runs again if `requirements.txt` changes; successful subsequent
+launches do not run pip. An already prepared environment using another supported
+Python version can also be used. It requires a running, non-elevated Explorer
+desktop and does not change execution policy. If the terminal was opened with
+another administrator account, the app runs as the desktop user, who must
+have access to this checkout and its virtual environment.
+
+To start the app automatically when Explorer processes your Startup folder at
+sign-in, run `.\enable_autostart.ps1` once as your normal account. No administrator
+rights are needed. It creates (or updates) **Mouse Monitor Pro.lnk** in your
+per-user Startup folder, pointing to `run_as_user.ps1` in this checkout. Keep
+the checkout in place; first-run setup also works at sign-in. Rerun the installer if you move
+them. To disable autostart, open `shell:startup` in Explorer and delete that
+shortcut. Restarting Explorer does not necessarily process Startup items again.
+
 **Administrator terminals:** Windows may withhold mouse-hook events when the
 foreground app has a higher integrity level than the monitor. In Follow cursor
 mode the HUD still follows the system pointer on the same desktop, but displays
