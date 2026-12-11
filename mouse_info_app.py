@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 import tkinter.font as tkfont
 import ctypes
 from ctypes import wintypes
@@ -1383,6 +1383,8 @@ SKINS = {
 TRANSLATIONS = {
     "English": {
         "hw_info_title": "HARDWARE INFORMATION",
+        "open_input_settings": "Open Windows mouse settings",
+        "input_settings_error": "Could not open Windows mouse settings.",
         "device": "Device",
         "win_speed": "Win Speed",
         "pointer_precision": "Pointer precision",
@@ -1478,6 +1480,8 @@ TRANSLATIONS = {
     },
     "Русский": {
         "hw_info_title": "ИНФОРМАЦИЯ О ЖЕЛЕЗЕ",
+        "open_input_settings": "Открыть настройки мыши Windows",
+        "input_settings_error": "Не удалось открыть настройки мыши Windows.",
         "device": "Устройство",
         "win_speed": "Скорость Win",
         "pointer_precision": "Точность указателя",
@@ -2780,6 +2784,8 @@ class MainControlPanel:
                                  font=("Consolas", 9), bg="#f0f0f0")
         self.update_info_display()
         self.info_text.pack(fill="x")
+        ttk.Button(self.frame, text=t["open_input_settings"],
+                   command=self.open_input_settings).pack(fill="x", pady=(px(4), 0))
 
         head(t["display_settings"])
         for key, variable in (("show_pos", self.show_pos),
@@ -3844,6 +3850,15 @@ class MainControlPanel:
             self.injected_events += 1
             return
         self.enqueue_input(("scroll", x, y, dx, dy, time.perf_counter()), delivery_ms, timing)
+
+    def open_input_settings(self):
+        try:
+            os.startfile("ms-settings:mousetouchpad")
+        except OSError:
+            logging.exception("Could not open Windows mouse settings")
+            t = self.tr()
+            messagebox.showerror(t["open_input_settings"], t["input_settings_error"],
+                                 parent=self.root)
 
     def update_info_display(self):
         t = self.tr()

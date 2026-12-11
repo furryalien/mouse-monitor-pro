@@ -65,6 +65,24 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(list(self.synced.iterdir()), [self.probe])
         self.assertEqual(self.probe.read_bytes(), b"existing user file")
 
+    def test_input_settings_button_opens_windows_mouse_settings_without_starting_capture(self):
+        with patch.object(app.os, "startfile") as launch, \
+                patch.object(app.messagebox, "showerror") as error:
+            self.panel.open_input_settings()
+        launch.assert_called_once_with("ms-settings:mousetouchpad")
+        error.assert_not_called()
+        app.mouse.Listener.assert_not_called()
+        self.assertFalse(self.local.exists())
+
+    def test_input_settings_launch_failure_is_logged_and_shown(self):
+        with patch.object(app.os, "startfile", side_effect=OSError("Settings unavailable")), \
+                patch.object(app.messagebox, "showerror") as error, \
+                self.assertLogs(level="ERROR"):
+            self.panel.open_input_settings()
+        t = self.panel.tr()
+        error.assert_called_once_with(t["open_input_settings"], t["input_settings_error"],
+                                      parent=self.panel.root)
+
     def test_exports_are_independent(self):
         for opt, folder, ext in (("enable_summary", "logs", ".txt"),
                                  ("enable_logging", "logs", ".csv"),
