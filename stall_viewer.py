@@ -70,7 +70,7 @@ def load(path):
         rows(s, "monitor_threads")
         if not isinstance(s.get("system", {}).get("per_core_cpu_percent", {}), dict):
             raise ValueError("per_core_cpu_percent must be an object")
-    for key in ("clock", "capture_window", "monitor", "session_context"):
+    for key in ("clock", "capture_window", "monitor", "session_context", "etw"):
         if not isinstance(data.get(key, {}), dict):
             raise ValueError(f"{key} must be an object")
     monitor = data.get("monitor", {})
@@ -308,7 +308,7 @@ def table(headers, records):
 
 def diagnostics_section(d):
     context, monitor, clock = (d.get(key, {}) for key in ("session_context", "monitor", "clock"))
-    if not any((context, monitor, clock, d.get("event_timings"))):
+    if not any((context, monitor, clock, d.get("event_timings"), d.get("etw"))):
         return "<p>No extended capture or monitor diagnostics were recorded.</p>"
     settings = context.get("settings", {})
     blocks = [table(["Session detail", "Recorded value"], [
@@ -326,6 +326,25 @@ def diagnostics_section(d):
             fmt(clock.get("perf_counter_anchor_s"), digits=6)],
         ["Clock anchor uncertainty", fmt(clock.get("anchor_uncertainty_ms"), " ms", digits=4)],
     ])]
+    trace = d.get("etw")
+    if trace:
+        blocks.append("<h3>ETW flight recorder</h3>")
+        blocks.append(table(["Trace detail", "Recorded value"], [
+            ["Status / error", text(trace.get("status", "unknown")) + " / " + text(trace.get("error") or "none")],
+            ["Companion ETL (same folder)", text(trace.get("file", "not saved"))],
+            ["Profile / clock", text(trace.get("profile", "n/a")) + " / " + text(trace.get("clock", "n/a"))],
+            ["Buffer memory / saved size", fmt(trace.get("buffer_bytes"), " MiB", MIB) + " / " +
+                fmt(trace.get("size_bytes"), " MiB", MIB)],
+            ["Snapshot delay from trigger", fmt(trace.get("snapshot_delay_ms"), " ms")],
+            ["Events / log buffers lost (session totals)", fmt(trace.get("events_lost"), digits=0) + " / " +
+                fmt(trace.get("log_buffers_lost"), digits=0)],
+        ]))
+        blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Correlate its UTC "
+                      "timeline with the JSON trigger and monitor PID/thread IDs. Inspect CPU Usage "
+                      "(Precise), DPC/ISR, disk I/O and hard faults. No sampled stacks are collected. "
+                      "The ring overwrites old events: zero reported loss does not guarantee the "
+                      "trigger survived, a complete pre/post window, or complete process/image identity. "
+                      "Stop/coverage boundaries do not trim the ETL.</p>")
     events = d.get("event_timings", [])
     trigger = number(clock.get("trigger_perf_counter_s"))
     def relative(value):
@@ -460,6 +479,11 @@ def main():
         d = load(args.snapshot)
         if args.summary:
             print(d["event_utc"], *triage(d), sep="\n")
+            if trace := d.get("etw"):
+                print("ETW:", text(trace.get("status", "unknown")),
+                      text(trace.get("file") or trace.get("error") or "no trace saved"),
+                      "| snapshot delay:", fmt(trace.get("snapshot_delay_ms"), " ms"),
+                      "| lost events:", fmt(trace.get("events_lost"), digits=0))
             print("\nInvestigation ideas (heuristic leads, not confirmed root causes):")
             for idea, evidence, steps in investigation(d):
                 print(f"\n{idea}\n  Evidence and limits: {evidence}\n  Next steps: {steps}")

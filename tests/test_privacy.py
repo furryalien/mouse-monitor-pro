@@ -4,7 +4,7 @@ from pathlib import Path
 import json
 import os
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -56,9 +56,11 @@ class PrivacyTests(unittest.TestCase):
         self.panel.heatmap.screen_left = self.panel.heatmap.screen_top = 0
 
     def test_default_start_stop_and_exit_leave_no_records(self):
-        for stop in (self.panel.stop_session, self.panel.shutdown):
-            self.panel.toggle_tracker()
-            stop()
+        with patch.object(app, "LightEtwRecorder") as recorder:
+            for stop in (self.panel.stop_session, self.panel.shutdown):
+                self.panel.toggle_tracker()
+                stop()
+            recorder.assert_not_called()
         self.assertFalse(self.local.exists())
         self.assertEqual(list(self.synced.iterdir()), [self.probe])
         self.assertEqual(self.probe.read_bytes(), b"existing user file")
@@ -227,6 +229,102 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(len(record["session_context"]["artifact_sha256"]), 64)
         self.assertFalse(record["session_context"]["settings"]["csv_enabled"])
         self.assertIn("utc_anchor", record["clock"])
+
+    def test_etw_opt_in_saves_companion_and_stops_after_pending_exports(self):
+        p = self.panel
+        p.enable_stalls.set(True)
+        p.enable_etw.set(True)
+        with patch.object(app, "LightEtwRecorder") as recorder, \
+                patch.object(app, "PerformanceSampler") as sampler, \
+                patch.object(app.threading, "Thread", Thread), \
+                patch.object(app, "foreground_input_notice", return_value=None), \
+                patch.object(app.win32api, "GetTickCount", return_value=200):
+            etw = recorder.return_value
+            etw.error = None
+            etw.handle.value = 123
+            sampler.return_value.for_incident.return_value = {"status": "warming_up", "samples": []}
+
+            def snap(path, at, cutoff):
+                self.assertEqual(etw.stop.call_count, 0)
+                self.assertTrue(p.stalls is None or at <= app.time.perf_counter())
+                Path(path).write_bytes(b"trace")
+                return {"status": "saved", "file": Path(path).name, "size_bytes": 5}
+
+            etw.snapshot.side_effect = snap
+            p.toggle_tracker()
+            callbacks = app.mouse.Listener.call_args.kwargs
+            callbacks["win32_event_filter"](0, SimpleNamespace(time=80))
+            callbacks["on_scroll"](0, 0, 0, 1, False)
+            p.stop_session()
+            etw.start.assert_called_once()
+            etw.snapshot.assert_called_once()
+            etw.stop.assert_called_once()
+        path = next(self.local.rglob("*.json"))
+        record = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(record["etw"]["status"], "saved")
+        self.assertEqual(record["etw"]["file"], path.with_suffix(".etl").name)
+        self.assertEqual(path.with_suffix(".etl").read_bytes(), b"trace")
+        self.assertTrue(record["session_context"]["settings"]["etw_enabled"])
+
+    def test_etw_start_failure_is_visible_and_preserves_json(self):
+        p = self.panel
+        p.enable_stalls.set(True)
+        p.enable_etw.set(True)
+        with patch.object(app, "LightEtwRecorder") as recorder, \
+                patch.object(app, "PerformanceSampler") as sampler, \
+                patch.object(app.threading, "Thread", Thread), \
+                patch.object(app, "foreground_input_notice", return_value=None), \
+                patch.object(app.win32api, "GetTickCount", return_value=200):
+            etw = recorder.return_value
+            etw.error = "Access denied"
+            etw.handle.value = 0
+            etw.snapshot.return_value = {"status": "start_failed", "error": etw.error}
+            sampler.return_value.for_incident.return_value = {"status": "warming_up", "samples": []}
+            p.toggle_tracker()
+            self.assertIn("Access denied", p.etw_status.get())
+            callbacks = app.mouse.Listener.call_args.kwargs
+            callbacks["win32_event_filter"](0, SimpleNamespace(time=80))
+            callbacks["on_scroll"](0, 0, 0, 1, False)
+            p.stop_session()
+        record = json.loads(next(self.local.rglob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(record["etw"]["status"], "start_failed")
+        self.assertFalse(list(self.local.rglob("*.etl")))
+        self.assertEqual(p.stalls_saved, 1)
+
+    def test_etw_flush_does_not_wait_for_json_post_window(self):
+        p = self.panel
+        p.enable_stalls.set(True)
+        p.enable_etw.set(True)
+        trace_saved, release_json = Event(), Event()
+        with patch.object(app, "LightEtwRecorder") as recorder, \
+                patch.object(app, "PerformanceSampler") as sampler, \
+                patch.object(app.threading, "Thread", Thread), \
+                patch.object(app.StallDetector, "wait_for_ui",
+                             side_effect=lambda target: release_json.wait(10)), \
+                patch.object(app, "foreground_input_notice", return_value=None), \
+                patch.object(app.win32api, "GetTickCount", return_value=200):
+            etw = recorder.return_value
+            etw.error = None
+            etw.handle.value = 123
+            sampler.return_value.for_incident.return_value = {"status": "warming_up", "samples": []}
+
+            def snap(path, at, cutoff):
+                trace_saved.set()
+                return {"status": "saved", "file": Path(path).name}
+
+            etw.snapshot.side_effect = snap
+            p.toggle_tracker()
+            try:
+                callbacks = app.mouse.Listener.call_args.kwargs
+                callbacks["win32_event_filter"](0, SimpleNamespace(time=80))
+                callbacks["on_scroll"](0, 0, 0, 1, False)
+                p.process_events()
+                p.flush_stall(app.time.perf_counter() + .3)
+                self.assertTrue(trace_saved.wait(5), "ETW waited behind the JSON post-window")
+                self.assertFalse(p.stall_writes[0][0].done())
+            finally:
+                release_json.set()
+                p.stop_session()
 
     def test_live_stall_opt_in_and_threshold_do_not_restart_monitor(self):
         p = self.panel

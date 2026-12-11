@@ -5,12 +5,45 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 POWERSHELL = shutil.which("powershell.exe")
 LAUNCHER = Path(__file__).resolve().parents[1] / "run_as_user.ps1"
+
+
+class IsolatedStartupTests(unittest.TestCase):
+    def test_console_and_windowless_startup_load_only_the_application_etw_helper(self):
+        app = LAUNCHER.with_name("mouse_info_app.py")
+        with tempfile.TemporaryDirectory(prefix="mouse isolated startup ") as directory:
+            root = Path(directory)
+            for name in ("etw_capture.py", "tkinter.py"):
+                (root / name).write_text("raise RuntimeError('Untrusted module was imported')\n")
+            output = root / "startup.json"
+            code = (
+                "import json, pathlib, runpy, sys; "
+                "app = runpy.run_path(sys.argv[1], run_name='startup_test'); "
+                "recorder = app['LightEtwRecorder'](); "
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({"
+                "'isolated': sys.flags.isolated, 'status': recorder.status, "
+                "'handle': recorder.handle.value, "
+                "'helper': app['_etw_module'].__file__}))"
+            )
+            for name in ("python.exe", "pythonw.exe"):
+                with self.subTest(interpreter=name):
+                    output.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        [str(Path(sys.executable).with_name(name)), "-I", "-c", code,
+                         str(app), str(output)],
+                        cwd=root, env=dict(os.environ, PYTHONPATH=str(root)),
+                        capture_output=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(output.read_text()), {
+                        "isolated": 1, "status": "not_started", "handle": 0,
+                        "helper": str(app.with_name("etw_capture.py")),
+                    })
 
 
 @unittest.skipUnless(POWERSHELL, "Windows PowerShell is required")
@@ -34,7 +67,7 @@ class UserLauncherTests(unittest.TestCase):
                 (root / "mouse_info_app.py").touch()
             harness = r'''
 $ErrorActionPreference = 'Stop'
-Get-Command Get-FileHash | Out-Null
+function Get-FileHash { throw 'Launcher must not depend on utility module discovery' }
 $application = [pscustomobject]@{}
 $application | Add-Member ScriptMethod ShellExecute {
     ConvertTo-Json -Compress -InputObject @($args)

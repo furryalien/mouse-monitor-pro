@@ -12,7 +12,17 @@ $stamp = Join-Path $PSScriptRoot '.venv\mouse-monitor-requirements.sha256'
 if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
     throw "Application not found: $app"
 }
-$requirementsHash = (Get-FileHash -LiteralPath $requirements -Algorithm SHA256).Hash
+$hasher = [Security.Cryptography.SHA256]::Create()
+try {
+    $stream = [IO.File]::OpenRead($requirements)
+    try {
+        $requirementsHash = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+    }
+} finally {
+    $hasher.Dispose()
+}
 function Test-EnvironmentReady {
     (Test-Path -LiteralPath $python -PathType Leaf) -and
         (Test-Path -LiteralPath $consolePython -PathType Leaf) -and

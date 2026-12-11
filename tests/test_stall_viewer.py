@@ -20,6 +20,21 @@ class ViewerTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.data), encoding="utf-8")
         return viewer.load(self.path)
 
+    def test_etw_metadata_is_shown_without_loading_or_linking_the_trace(self):
+        self.data["etw"] = {"status": "saved", "file": "<unsafe>.etl", "profile": "light-scheduling-v1",
+                            "snapshot_delay_ms": 5200, "events_lost": 3, "log_buffers_lost": 1}
+        report = viewer.render(self.read(), self.path.name)
+        self.assertIn("ETW flight recorder", report)
+        self.assertIn("&lt;unsafe&gt;.etl", report)
+        self.assertNotIn("<unsafe>.etl", report)
+        self.assertIn("5,200 ms", report)
+        self.assertIn("zero reported loss does not guarantee", report)
+        self.data["etw"] = {"status": "start_failed", "error": "Access <denied>"}
+        self.assertIn("Access &lt;denied&gt;", viewer.render(self.read(), self.path.name))
+        self.data["etw"] = []
+        with self.assertRaisesRegex(ValueError, "etw must be an object"):
+            self.read()
+
     def test_triage_uses_covering_interval_not_highest_nearby_value(self):
         self.data["performance"] = {"status": "available", "samples": [
             {"offset_from_stall_ms": -20, "interval_ms": 1000, "system": {"cpu_percent": 100}},

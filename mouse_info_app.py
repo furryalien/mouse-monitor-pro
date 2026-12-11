@@ -16,6 +16,7 @@ import csv
 import json
 import os
 import hashlib
+import importlib.util
 import platform
 import win32gui
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,16 @@ import win32pdh
 import pythoncom
 from win32com.shell import shell, shellcon
 from collections import deque
+
+if getattr(sys, "frozen", False):
+    from etw_capture import LightEtwRecorder
+else:
+    # -I excludes the script directory. Load only this sibling, not cwd/PYTHONPATH.
+    _etw_spec = importlib.util.spec_from_file_location(
+        "etw_capture", os.path.join(os.path.dirname(os.path.abspath(__file__)), "etw_capture.py"))
+    _etw_module = importlib.util.module_from_spec(_etw_spec)
+    _etw_spec.loader.exec_module(_etw_module)
+    LightEtwRecorder = _etw_module.LightEtwRecorder
 
 def data_dir():
     """Resolve the per-user export root without creating or probing files."""
@@ -722,7 +733,14 @@ def merge_time_rows(before, after, key):
     return sorted({row[key]: row for row in [*before, *after]}.values(), key=lambda row: row[key])
 
 
-def save_stall(snapshot, performance=None, event_time=None, detector=None):
+def save_stall_trace(event_utc, event_time, cutoff, etw):
+    directory = export_dir("stalls")
+    stamp = datetime.fromisoformat(event_utc).strftime("%Y%m%d_%H%M%S_%fZ")
+    path = unique_path(directory, "stall_" + stamp, ".etl")
+    return etw.snapshot(path, event_time, cutoff)
+
+
+def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_future=None):
     cutoff = snapshot.get("capture_end_perf_counter_s")
     if detector is not None:
         detector.thread_ids["export"] = threading.get_native_id()
@@ -757,6 +775,12 @@ def save_stall(snapshot, performance=None, event_time=None, detector=None):
             current["capture_window"]["available_end_ms"] = initial_window["available_end_ms"]
         current["post_window_complete"] = current["post_window_complete"] and not truncated
         snapshot.update(current)
+    if etw_future is not None:
+        try:
+            snapshot["etw"] = etw_future.result()
+        except OSError as error:
+            logging.exception("Could not export stall ETW trace")
+            snapshot["etw"] = {"status": "snapshot_failed", "error": str(error)}
     payload = json.dumps(snapshot, separators=(",", ":"), allow_nan=False)
     if len(payload.encode("utf-8")) + 1 > STALL_SNAPSHOT_LIMIT:
         raise OSError("Stall snapshot exceeds the 2 MiB limit")
@@ -1381,6 +1405,10 @@ TRANSLATIONS = {
         "stall_off": "Stall recording off | Saved this session: {}",
         "stall_saved": "Stall snapshots: {} | Last: {} ms",
         "stall_error": "Could not save or open snapshots (check LocalAppData)",
+        "enable_etw": "Light ETW with stalls (admin; system-wide)",
+        "etw_off": "ETW off (select before stall recording)",
+        "etw_recording": "ETW: 64 MiB memory ring; saves .etl on stalls",
+        "etw_error": "ETW failed: {} (JSON capture continues)",
         "overlay_style": "OVERLAY STYLING",
         "click_through": "Click-through mode",
         "transparency": "Transparency:",
@@ -1472,6 +1500,10 @@ TRANSLATIONS = {
         "stall_off": "Запись задержек выключена | Сохранено за сеанс: {}",
         "stall_saved": "Снимки задержек: {} | Последняя: {} мс",
         "stall_error": "Ошибка записи или открытия снимков (проверьте LocalAppData)",
+        "enable_etw": "Лёгкая ETW при задержках (админ; вся система)",
+        "etw_off": "ETW выключена (выберите до записи задержек)",
+        "etw_recording": "ETW: кольцо 64 МиБ в памяти; .etl при задержках",
+        "etw_error": "Ошибка ETW: {} (запись JSON продолжается)",
         "overlay_style": "СТИЛИЗАЦИЯ OVERLAY",
         "click_through": "Click-through (сквозь окно)",
         "transparency": "Прозрачность:",
@@ -2597,6 +2629,10 @@ class MainControlPanel:
         self.enable_heatmap = tk.BooleanVar(value=False)
         self.enable_summary = tk.BooleanVar(value=False)
         self.enable_stalls = tk.BooleanVar(value=False)
+        self.enable_etw = tk.BooleanVar(value=False)
+        self.etw_status = tk.StringVar()
+        self.stall_etw = None
+        self.stall_trace_writer = None
         self.stall_threshold = tk.StringVar(value="100")
         self.stall_status = tk.StringVar()
         self.stalls = self.stall_writer = self.stall_performance = None
@@ -2768,6 +2804,11 @@ class MainControlPanel:
                                  textvariable=self.stall_threshold, width=4, state="readonly")
         threshold.pack(side="left")
         threshold.bind("<<ComboboxSelected>>", self.on_stall_threshold_change)
+        self.etw_check = ttk.Checkbutton(self.frame, text=t["enable_etw"],
+                                         variable=self.enable_etw)
+        self.etw_check.pack(fill="x")
+        ttk.Label(self.frame, textvariable=self.etw_status, wraplength=360).pack(fill="x")
+        self.refresh_etw_status()
         ttk.Button(self.frame, text=t["stall_folder"], command=self.open_stall_folder).pack(fill="x")
         ttk.Label(self.frame, textvariable=self.stall_status).pack(fill="x")
         self.set_export_controls_locked(self.tracker is not None)
@@ -3225,7 +3266,11 @@ class MainControlPanel:
             cutoff = snapshot.get("capture_end_perf_counter_s")
             snapshot["performance"] = self.stall_performance.for_incident(
                 event_time, end=time.perf_counter() if cutoff is None else cutoff)
-            future = self.stall_writer.submit(save_stall, snapshot, self.stall_performance, event_time, self.stalls)
+            trace = (self.stall_trace_writer.submit(save_stall_trace, snapshot["event_utc"],
+                                                    event_time, cutoff, self.stall_etw)
+                     if self.stall_trace_writer is not None else None)
+            future = self.stall_writer.submit(save_stall, snapshot, self.stall_performance,
+                                              event_time, self.stalls, trace)
             self.stall_writes.append((future, duration))
 
     def collect_stall_writes(self):
@@ -3241,6 +3286,16 @@ class MainControlPanel:
             text = (self.tr()["stall_error"] if self.stall_write_failed else
                     self.tr()["stall_saved"].format(self.stalls_saved, duration))
             self.stall_status.set(text)
+            self.refresh_etw_status()
+
+    def refresh_etw_status(self):
+        if hasattr(self, "etw_check"):
+            self.etw_check.state(["disabled" if self.stalls is not None else "!disabled"])
+        if self.stall_etw is not None and self.stall_etw.error:
+            self.etw_status.set(self.tr()["etw_error"].format(self.stall_etw.error))
+        else:
+            self.etw_status.set(self.tr()["etw_recording" if self.stall_etw is not None
+                                         and self.stall_etw.handle.value else "etw_off"])
 
     def open_stall_folder(self):
         try:
@@ -3892,6 +3947,7 @@ class MainControlPanel:
     def start_stall_recording(self):
         context = stall_session_context({"csv_enabled": self.enable_logging.get(),
             "heatmap_enabled": self.enable_heatmap.get(), "summary_enabled": self.enable_summary.get(),
+            "etw_enabled": self.enable_etw.get(),
             "display_mode": self.position_mode, "skin": self.skin_var.get(),
             "click_through": self.click_through.get(), "overlay_alpha": self.overlay_alpha.get()})
         now = time.perf_counter()
@@ -3903,6 +3959,14 @@ class MainControlPanel:
         self.stalls.count = self.stall_incidents
         self.stalls.quiet_until = max(now, self.stall_quiet_until)
         self.stall_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stall-export")
+        if self.stall_etw is not None and self.stall_etw.handle.value:
+            self.stall_etw.stop()
+        if self.stall_etw is None or not self.stall_etw.handle.value:
+            self.stall_etw = LightEtwRecorder() if self.enable_etw.get() else None
+        if self.stall_etw is not None and self.enable_etw.get():
+            self.stall_etw.start()
+            self.stall_trace_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stall-etw")
+        self.refresh_etw_status()
         self.stall_performance = PerformanceSampler(self.stalls.thread_ids)
         self.stall_performance.start()
         self.next_coverage_check = now
@@ -3918,7 +3982,13 @@ class MainControlPanel:
         self.stalls = None
         self.stall_performance.stop()
         self.stall_writer.shutdown(wait=True)
+        if self.stall_trace_writer is not None:
+            self.stall_trace_writer.shutdown(wait=True)
+            self.stall_trace_writer = None
         self.collect_stall_writes()
+        if self.stall_etw is not None:
+            self.stall_etw.stop()
+        self.refresh_etw_status()
         self.stall_writer = self.stall_performance = None
 
     def toggle_tracker(self):
