@@ -36,12 +36,14 @@ class ViewerTests(unittest.TestCase):
             self.read()
 
     def test_wait_stack_configuration_and_rundown_warning_are_visible(self):
+        self.data["clock"] = {"capture_anchor": {"source": "etw_preflush"}}
         self.data["etw"] = {
             "status": "saved_with_warnings", "profile": "wait-stacks-v2", "file": "stall.etl",
             "error": "ETW rundown failed: Access <denied>", "stack_walks_enabled": True,
             "stack_walk_events": ["Thread/CSwitch", "Dispatcher/ReadyThread"],
             "filename_mappings": True, "rundown_status": "failed",
             "rundown_error": "Access <denied>", "rundown_duration_ms": 12.5,
+            "identities": {"status": "available", "processes": []},
         }
         report = viewer.render(self.read(), self.path.name)
         self.assertIn("wait-stacks-v2", report)
@@ -49,6 +51,9 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("12.5 ms", report)
         self.assertIn("Access &lt;denied&gt;", report)
         self.assertIn("switch-out stacks", report)
+        self.assertIn("fresh pre-flush UTC/QPC anchor", report)
+        self.assertIn("Post-flush process and thread identities", report)
+        self.assertNotIn("No sampled stacks are collected", report)
         result = subprocess.run(
             [sys.executable, str(Path(viewer.__file__)), str(self.path), "--summary"],
             capture_output=True, text=True, timeout=15)

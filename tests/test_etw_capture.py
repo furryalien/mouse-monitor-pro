@@ -117,7 +117,6 @@ class EtwTests(unittest.TestCase):
 
         self.start_api.side_effect = start
 
-<<<<<<< Updated upstream
     def test_native_creation_filetime_keeps_sub_millisecond_precision(self):
         created = 134415095258568377
         def times(handle, birth, exit_time, kernel, user):
@@ -126,7 +125,7 @@ class EtwTests(unittest.TestCase):
             return 1
         with patch.object(etw._kernel, "GetProcessTimes", side_effect=times):
             self.assertEqual(etw.process_creation_time(99), created)
-=======
+
     def test_stack_configuration_and_session_scoped_rundown_precede_flush(self):
         operations = []
 
@@ -214,7 +213,6 @@ class EtwTests(unittest.TestCase):
         self.control_api.return_value = 0
         self.recorder.stop()
         self.assertEqual(self.recorder.handle.value, 0)
->>>>>>> Stashed changes
 
     def test_ring_snapshots_keep_session_and_report_loss_and_timing(self):
         self.recorder.start()
@@ -290,6 +288,8 @@ class EtwTests(unittest.TestCase):
 class NativeEtwTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(etw, "SESSION_NAME", f"MouseMonitorPro.Tests.{os.getpid()}"))
+        # Validate both rundown passes without assuming production-ring retention.
+        self.enterContext(patch.object(etw, "BUFFER_COUNT", 4096))
 
     def test_repeated_memory_snapshots_are_readable_and_stop_preserves_files(self):
         recorder = etw.LightEtwRecorder()

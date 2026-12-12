@@ -374,21 +374,15 @@ def diagnostics_section(d):
             ["Events / log buffers lost (session totals)", fmt(trace.get("events_lost"), digits=0) + " / " +
                 fmt(trace.get("log_buffers_lost"), digits=0)],
         ]))
-<<<<<<< Updated upstream
         clock_label = ("fresh pre-flush UTC/QPC anchor" if anchor.get("source") == "etw_preflush"
                        else "UTC/QPC anchor (see recorded source)")
         blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Align raw QPC "
                       f"timestamps with trigger ticks and the {clock_label} where available; "
                       "ETL header end times can disagree with retained event timestamps. Use monitor PID/thread IDs. Inspect CPU Usage "
-                      "(Precise), DPC/ISR, disk I/O and hard faults. No sampled stacks are collected. "
-=======
-        blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Correlate its UTC "
-                      "timeline with the JSON trigger and monitor PID/thread IDs. Inspect CPU Usage "
                       "(Precise), DPC/ISR, disk I/O and hard faults. When wait stacks are enabled, "
                       "inspect switch-out stacks for the blocking call and ready-thread stacks for "
                       "the waking path; native symbols may be needed. No sampled CPU profiling is enabled. "
                       "Older light-scheduling-v1 captures have no wait stacks or per-snapshot rundown. "
->>>>>>> Stashed changes
                       "The ring overwrites old events: zero reported loss does not guarantee the "
                       "trigger survived, a complete pre/post window, or complete process/image identity. "
                       "Stop/coverage boundaries do not trim the ETL.</p>")

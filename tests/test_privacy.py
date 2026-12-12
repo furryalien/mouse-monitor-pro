@@ -615,6 +615,25 @@ class StallDetectionTests(unittest.TestCase):
         self.assertEqual((report["status"], report["file"]), ("saved", "saved.etl"))
         self.assertEqual(report["identities"]["status"], "capture_failed")
 
+    def test_rundown_warning_still_collects_post_flush_identities(self):
+        recorder = Mock()
+        anchor = {"qpc_ticks": 1_000_000_000}
+        recorder.snapshot.return_value = {
+            "status": "saved_with_warnings", "file": "saved.etl", "clock_anchor": anchor,
+            "rundown_status": "failed", "error": "ETW rundown failed: Access denied",
+        }
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "capture_identities",
+                             return_value={"status": "available", "processes": [{"pid": 9}]}) as identities:
+            report = app.save_stall_trace("2026-01-01T00:00:00+00:00", 100, None, recorder, [9], [-1000])
+        identities.assert_called_once_with([9])
+        self.assertEqual((report["status"], report["file"]), ("saved_with_warnings", "saved.etl"))
+        self.assertEqual(report["clock_anchor"], anchor)
+        self.assertEqual(report["rundown_status"], "failed")
+        self.assertIn("Access denied", report["error"])
+        self.assertEqual(report["identities"]["processes"], [{"pid": 9}])
+        self.assertEqual(report["identities"]["selection_sample_offsets_ms"], [-1000])
+
     def test_clock_fallback_is_labeled_and_invalid_comparison_preserves_incident(self):
         utc = "2026-01-01T00:00:00+00:00"
         snapshot = {"event_utc": utc, "clock": {"utc_anchor": "invalid", "perf_counter_anchor_s": 100}}

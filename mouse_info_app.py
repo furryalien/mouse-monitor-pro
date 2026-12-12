@@ -798,7 +798,7 @@ def save_stall_trace(event_utc, event_time, cutoff, etw, process_ids=(), sample_
     stamp = datetime.fromisoformat(event_utc).strftime("%Y%m%d_%H%M%S_%fZ")
     path = unique_path(directory, "stall_" + stamp, ".etl")
     report = etw.snapshot(path, event_time, cutoff)
-    if report.get("status") == "saved":
+    if report.get("status") in ("saved", "saved_with_warnings"):
         try:
             report["identities"] = capture_identities(process_ids)
         except (OSError, pywintypes.error) as error:
