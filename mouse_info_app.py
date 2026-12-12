@@ -640,8 +640,9 @@ class PerformanceSampler:
                 rows[pid]["disk_status"] = "interval_or_counter_reset"
         disk_wall_ms = (time.perf_counter() - disk_began) * 1000
         self.disk_baseline = new_baseline
-        self.disk_info_cache = {pid: value for pid, value in self.disk_info_cache.items()
-                                if pid in current}
+        if collect_disk:
+            self.disk_info_cache = {pid: value for pid, value in self.disk_info_cache.items()
+                                    if pid in current}
         rankings["sampled_disk_Bps"] = (self._top(rows.values(),
             lambda r: (r["disk_read_Bps"] or 0) + (r["disk_write_Bps"] or 0)) if collect_disk else None)
         selected = dict.fromkeys(pid for group in rankings.values() for pid in group or ())
@@ -798,7 +799,11 @@ def save_stall_trace(event_utc, event_time, cutoff, etw, process_ids=(), sample_
     path = unique_path(directory, "stall_" + stamp, ".etl")
     report = etw.snapshot(path, event_time, cutoff)
     if report.get("status") == "saved":
-        report["identities"] = capture_identities(process_ids)
+        try:
+            report["identities"] = capture_identities(process_ids)
+        except (OSError, pywintypes.error) as error:
+            logging.warning("Post-flush identity capture failed: %s", error)
+            report["identities"] = {"status": "capture_failed", "error": type(error).__name__}
         report["identities"]["selection_sample_offsets_ms"] = list(sample_offsets)
     return report
 
@@ -845,19 +850,25 @@ def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_f
             logging.exception("Could not export stall ETW trace")
             snapshot["etw"] = {"status": "snapshot_failed", "error": str(error)}
     if "clock" in snapshot:
-        anchor = snapshot.get("etw", {}).get("clock_anchor") or clock_snapshot()
-        snapshot["clock"]["capture_anchor"] = anchor
-        frequency = anchor.get("qpc_frequency_hz")
-        trigger = snapshot["clock"].get("trigger_perf_counter_s")
-        if (type(frequency) is int and frequency > 0 and type(trigger) in (float, int)
-                and math.isfinite(trigger)):
-            snapshot["clock"].update(qpc_frequency_hz=frequency, trigger_qpc_ticks=round(trigger * frequency))
-        perf = anchor.get("perf_counter_anchor_s")
-        if perf is not None and math.isfinite(perf):
-            expected = (datetime.fromisoformat(snapshot["clock"]["utc_anchor"]) +
-                        timedelta(seconds=perf - snapshot["clock"]["perf_counter_anchor_s"]))
-            skew = (datetime.fromisoformat(anchor["utc_anchor"]) - expected).total_seconds() * 1000
-            snapshot["clock"]["utc_anchor_difference_ms"] = round(skew, 3) if math.isfinite(skew) else None
+        try:
+            anchor = snapshot.get("etw", {}).get("clock_anchor")
+            source = "etw_preflush" if anchor else "export_fallback"
+            anchor = dict(anchor or clock_snapshot(), source=source)
+            snapshot["clock"]["capture_anchor"] = anchor
+            frequency = anchor.get("qpc_frequency_hz")
+            trigger = snapshot["clock"].get("trigger_perf_counter_s")
+            if (type(frequency) is int and frequency > 0 and type(trigger) in (float, int)
+                    and math.isfinite(trigger)):
+                snapshot["clock"].update(qpc_frequency_hz=frequency, trigger_qpc_ticks=round(trigger * frequency))
+            perf = anchor.get("perf_counter_anchor_s")
+            if perf is not None and math.isfinite(perf):
+                expected = (datetime.fromisoformat(snapshot["clock"]["utc_anchor"]) +
+                            timedelta(seconds=perf - snapshot["clock"]["perf_counter_anchor_s"]))
+                skew = (datetime.fromisoformat(anchor["utc_anchor"]) - expected).total_seconds() * 1000
+                snapshot["clock"]["utc_anchor_difference_ms"] = round(skew, 3) if math.isfinite(skew) else None
+        except (OSError, ValueError, OverflowError, TypeError, KeyError) as error:
+            logging.warning("Supplemental capture clock unavailable: %s", error)
+            snapshot["clock"].update(comparison_status="failed", comparison_error=type(error).__name__)
     payload = json.dumps(snapshot, separators=(",", ":"), allow_nan=False)
     if len(payload.encode("utf-8")) + 1 > STALL_SNAPSHOT_LIMIT:
         raise OSError("Stall snapshot exceeds the 2 MiB limit")

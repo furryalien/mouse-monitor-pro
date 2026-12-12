@@ -43,6 +43,8 @@ class PrivacyTests(unittest.TestCase):
                           (app.MainControlPanel, "process_queue_loop")):
             stack.enter_context(patch.object(obj, name))
         stack.enter_context(patch.object(app.mouse, "Listener"))
+        stack.enter_context(patch.object(app, "capture_identities",
+            side_effect=lambda ids: {"status": "available", "processes": [], "selected_pids": list(ids)}))
         tracker = stack.enter_context(patch.object(app, "FloatingTracker")).return_value
         tracker.dv_samples = []
         tracker.fault_counts = tracker.suspect_counts = {}
@@ -283,6 +285,7 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(record["etw"]["file"], path.with_suffix(".etl").name)
         self.assertEqual(path.with_suffix(".etl").read_bytes(), b"trace")
         self.assertTrue(record["session_context"]["settings"]["etw_enabled"])
+        self.assertEqual(record["etw"]["identities"]["selected_pids"], [os.getpid()])
 
     def test_etw_start_failure_is_visible_and_preserves_json(self):
         p = self.panel
@@ -306,6 +309,7 @@ class PrivacyTests(unittest.TestCase):
             p.stop_session()
         record = json.loads(next(self.local.rglob("*.json")).read_text(encoding="utf-8"))
         self.assertEqual(record["etw"]["status"], "start_failed")
+        app.capture_identities.assert_not_called()
         self.assertFalse(list(self.local.rglob("*.etl")))
         self.assertEqual(p.stalls_saved, 1)
 
@@ -427,6 +431,76 @@ class StallGraphTests(unittest.TestCase):
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_disk_objects_are_reused_only_for_the_same_exact_process_lifetime(self):
+        sampler = app.PerformanceSampler()
+        handle = Mock()
+        reports = [SimpleNamespace(bytes_read_count=n, bytes_written_count=2 * n) for n in (100, 500)]
+        providers = [Mock(), Mock()]
+        closes_during_probe = []
+        for proc, report in zip(providers, reports):
+            def read(report=report):
+                closes_during_probe.append(handle.Close.call_count)
+                return report
+            proc.disk_usage.get_report.side_effect = read
+        sampler.disk_provider = Mock(side_effect=providers)
+        with patch.object(app.win32api, "OpenProcess", return_value=handle), \
+                patch.object(app, "process_creation_time", side_effect=[101, 101, 102]):
+            first = sampler._disk_counts(9)
+            second = sampler._disk_counts(9)
+            replacement = sampler._disk_counts(9)
+        self.assertEqual([s[0] for s in (first, second, replacement)], [101, 101, 102])
+        self.assertEqual([s[2] for s in (first, second, replacement)], [100, 100, 500])
+        self.assertEqual(sampler.disk_provider.call_count, 2)
+        self.assertEqual(closes_during_probe, [0, 1, 2])
+        self.assertEqual(handle.Close.call_count, 3)
+
+    def test_native_disk_access_failure_evicts_cache_without_escaping(self):
+        sampler = app.PerformanceSampler()
+        sampler.disk_provider = Mock()
+        sampler.disk_info_cache[9] = (101, Mock())
+        with patch.object(app.win32api, "OpenProcess",
+                          side_effect=app.pywintypes.error(5, "OpenProcess", "Access denied")):
+            self.assertIsNone(sampler._disk_counts(9))
+        self.assertFalse(sampler.disk_info_cache)
+        sampler.disk_provider.assert_not_called()
+
+    def test_skipped_disk_sampling_preserves_baselines_and_does_not_report_idle(self):
+        sampler = app.PerformanceSampler()
+        sampler.disk_provider = Mock()
+        sampler.monitor_pid = 9
+        ids = {"app:9": 9}
+        metrics = {k: {"app:9": 100} for k in sampler.PROCESS_COUNTERS}
+        with patch.object(sampler, "_disk_counts",
+                          side_effect=[(101, 10, 100, 200), (101, 14, 500, 600), (101, 20, 600, 700)]) as probe:
+            sampler._process_rows(ids, metrics, False)
+            sampler.disk_info_cache[14] = (201, Mock())
+            skipped = sampler._process_rows(ids, metrics, True, collect_disk=False)
+            probe.assert_called_once()
+            self.assertEqual(sampler.disk_baseline[9][1], 10)
+            self.assertIn(14, sampler.disk_info_cache)
+            self.assertEqual(skipped["process_disk_status"], "skipped_cadence")
+            self.assertIsNone(skipped["top_pids"]["sampled_disk_Bps"])
+            self.assertIsNone(skipped["processes"][0]["disk_read_Bps"])
+            measured = sampler._process_rows(ids, metrics, True)["processes"][0]
+            self.assertNotIn(14, sampler.disk_info_cache)
+            self.assertEqual((measured["disk_read_Bps"], measured["disk_interval_ms"]), (100, 4000))
+            self.assertEqual(measured["disk_sample_perf_counter_s"], 14)
+            stale = sampler._process_rows(ids, metrics, True)["processes"][0]
+            self.assertIsNone(stale["disk_read_Bps"])
+            self.assertEqual(stale["disk_status"], "interval_or_counter_reset")
+
+    def test_disk_cache_is_cleared_before_com_uninitializes(self):
+        sampler = app.PerformanceSampler()
+        sampler.disk_info_cache[9] = (101, Mock())
+        sampler.stop_event.set()
+        with patch.object(app.pythoncom, "CoInitializeEx"), \
+                patch.object(app.pythoncom, "CoUninitialize",
+                             side_effect=lambda: self.assertFalse(sampler.disk_info_cache)), \
+                patch.object(app.win32pdh, "OpenQuery", return_value=1), \
+                patch.object(app.win32pdh, "CloseQuery"), patch.object(sampler, "_counter"):
+            sampler._run()
+        self.assertFalse(sampler.disk_info_cache)
+
     def test_process_ranking_cpu_share_and_disk_rates(self):
         sampler = app.PerformanceSampler()
         sampler.logical_cpus = 4
@@ -505,6 +579,53 @@ class PerformanceTests(unittest.TestCase):
 
 
 class StallDetectionTests(unittest.TestCase):
+    def test_callback_cpu_stays_paired_with_the_maximum_wall_callback(self):
+        detector = app.StallDetector(100, 0)
+        detector.heartbeat(0, 0, 1, 0, None, None, True, cpu_ms=0)
+        detector.heartbeat(.1, 0, 80, 0, None, None, True, cpu_ms=1)
+        detector.heartbeat(.2, 0, 10, 0, None, None, True, cpu_ms=9)
+        detector.heartbeat(.3, 0, 2, 0, None, None, True, cpu_ms=0)
+        health = detector.context(0, .3)["monitor"]["health_samples"][-1]
+        self.assertEqual((health["ui_work_ms"], health["ui_cpu_ms"]), (80, 1))
+
+    def test_export_uses_fresh_preflush_anchor_without_rewriting_original_utc(self):
+        utc = "2026-01-01T00:00:00+00:00"
+        snapshot = {"event_utc": utc, "clock": {"utc_anchor": utc, "perf_counter_anchor_s": 100,
+                                               "trigger_perf_counter_s": 105}}
+        anchor = {"utc_anchor": "2026-01-01T00:00:12+00:00", "perf_counter_anchor_s": 110,
+                  "qpc_frequency_hz": 10_000_000}
+        future = Mock()
+        future.result.return_value = {"status": "saved", "clock_anchor": anchor}
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "clock_snapshot", side_effect=AssertionError("Must use preflush anchor")):
+            saved = json.loads(Path(app.save_stall(snapshot, etw_future=future)).read_text(encoding="utf-8"))
+        self.assertEqual(saved["event_utc"], utc)
+        self.assertEqual(saved["clock"]["utc_anchor_difference_ms"], 2000)
+        self.assertEqual(saved["clock"]["trigger_qpc_ticks"], 1_050_000_000)
+        self.assertEqual(saved["clock"]["capture_anchor"]["source"], "etw_preflush")
+
+    def test_supplemental_native_identity_failure_preserves_successful_etl_metadata(self):
+        recorder = Mock()
+        recorder.snapshot.return_value = {"status": "saved", "file": "saved.etl"}
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "capture_identities",
+                             side_effect=app.pywintypes.error(5, "Toolhelp", "Access denied")), \
+                self.assertLogs(level="WARNING"):
+            report = app.save_stall_trace("2026-01-01T00:00:00+00:00", 100, None, recorder, [9])
+        self.assertEqual((report["status"], report["file"]), ("saved", "saved.etl"))
+        self.assertEqual(report["identities"]["status"], "capture_failed")
+
+    def test_clock_fallback_is_labeled_and_invalid_comparison_preserves_incident(self):
+        utc = "2026-01-01T00:00:00+00:00"
+        snapshot = {"event_utc": utc, "clock": {"utc_anchor": "invalid", "perf_counter_anchor_s": 100}}
+        anchor = {"utc_anchor": utc, "perf_counter_anchor_s": 110}
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "clock_snapshot", return_value=anchor), self.assertLogs(level="WARNING"):
+            saved = json.loads(Path(app.save_stall(snapshot)).read_text(encoding="utf-8"))
+        self.assertEqual(saved["event_utc"], utc)
+        self.assertEqual(saved["clock"]["capture_anchor"]["source"], "export_fallback")
+        self.assertEqual(saved["clock"]["comparison_status"], "failed")
+
     def test_maximum_bounded_capture_fits_viewer_and_oversize_export_is_explicit(self):
         import stall_viewer
         detector = app.StallDetector(100, 0)
@@ -527,6 +648,11 @@ class StallDetectionTests(unittest.TestCase):
         for ts in range(10, 52):
             sampler.samples.append((ts, {"system": system, "processes": processes, "interval_ms": 1000,
                                         "monitor_threads": []}))
+        snapshot["etw"] = {"status": "saved", "identities": {"status": "available", "processes": [
+            {"pid": pid, "name": "\u4e00" * 259, "created_filetime_100ns": 134415095258568377,
+             "threads": [{"tid": pid * 1000 + tid, "created_filetime_100ns": 134415095258568477,
+                          "lifetime_cpu_100ns": 123456789012345, "status": "available"} for tid in range(64)]}
+            for pid in range(6)]}}
         with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder):
             path = Path(app.save_stall(snapshot, sampler, 45, detector))
             self.assertLess(path.stat().st_size, stall_viewer.LIMIT)

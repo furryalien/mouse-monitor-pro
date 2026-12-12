@@ -204,3 +204,43 @@ class ViewerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, key):
                     self.read()
                 del self.data[key]
+
+    def test_new_clock_identity_and_self_cost_fields_are_visible_and_escaped(self):
+        self.data["clock"] = {"trigger_perf_counter_s": 100, "trigger_qpc_ticks": 1_000_000_000,
+            "qpc_frequency_hz": 10_000_000, "utc_anchor_difference_ms": 250,
+            "capture_anchor": {"utc_anchor": "2026-01-01T00:00:00+00:00", "perf_counter_anchor_s": 100}}
+        self.data["etw"] = {"status": "saved", "identities": {"status": "available", "processes": [
+            {"pid": 9, "name": "<unsafe>", "created_filetime_100ns": 134415095258568377,
+             "parent_status": "reused_pid", "threads": [
+                 {"tid": 10, "created_filetime_100ns": 134415095258568477, "lifetime_cpu_100ns": 1234}]}]}}
+        self.data["performance"] = {"samples": [{"offset_from_stall_ms": 500, "interval_ms": 1000,
+            "sampler_wall_ms": 20, "sampler_cpu_ms": 15.625, "process_disk_status": "sampled",
+            "process_disk_probes": 2, "processes": [{"pid": 9, "disk_interval_ms": 2000,
+                "disk_sample_perf_counter_s": 100.55, "disk_status": "sampled"}]}]}
+        d = self.read()
+        self.assertIn("UTC anchor drift", " ".join(viewer.triage(d)))
+        report = viewer.render(d, self.path.name)
+        for expected in ("134415095258568377", "reused_pid", "&lt;unsafe&gt;", "Sampler self-cost",
+                         "Disk interval (ms)", "Disk probe end offset (ms)",
+                         "not historical rundown", "ETL header end times"):
+            self.assertIn(expected, report)
+        self.assertIn("<td>2,000</td><td>50</td><td>sampled</td>", report)
+        self.assertNotIn("<unsafe>", report)
+        self.assertEqual(d, self.data)
+
+    def test_malformed_identity_and_fresh_clock_containers_are_rejected(self):
+        for extra in ({"etw": {"identities": []}}, {"etw": {"identities": {"processes": [{"threads": 42}]}}},
+                      {"clock": {"capture_anchor": []}}):
+            with self.subTest(extra=extra):
+                self.data.update(extra)
+                with self.assertRaises(ValueError):
+                    self.read()
+                for key in extra:
+                    del self.data[key]
+
+    def test_clock_difference_within_measurement_uncertainty_does_not_assert_drift(self):
+        self.data["clock"] = {"utc_anchor_difference_ms": 250, "anchor_uncertainty_ms": 150,
+                             "capture_anchor": {"anchor_uncertainty_ms": 200}}
+        self.assertNotIn("UTC anchor drift", " ".join(viewer.triage(self.read())))
+        self.data["clock"]["capture_anchor"]["anchor_uncertainty_ms"] = 1
+        self.assertIn("combined anchor uncertainty 151 ms", " ".join(viewer.triage(self.read())))

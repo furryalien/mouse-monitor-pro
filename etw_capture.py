@@ -146,7 +146,7 @@ def capture_identities(process_ids):
     """Bounded, post-flush identity evidence; never read paths or thread descriptions."""
     selected = list(dict.fromkeys(pid for pid in process_ids if type(pid) is int and pid > 0))[:6]
     began = time.perf_counter()
-    result = {"status": "available", "clock": clock_snapshot(), "processes": [],
+    result = {"status": "available", "clock": clock_snapshot(), "processes": [], "selected_pids": selected,
               "max_threads_per_process": 64, "max_thread_probes_per_process": 256}
     handle = _kernel.CreateToolhelp32Snapshot(0x6, 0)
     if handle == ctypes.c_void_p(-1).value:
@@ -229,7 +229,6 @@ def capture_identities(process_ids):
             child["parent_status"] = "verified_lifetime"
             child = parent
     result["processes"] = list(identities.values())
-    result["selected_pids"] = selected
     result["capture_wall_ms"] = round((time.perf_counter() - began) * 1000, 2)
     for row in sorted(result["processes"], key=lambda r: len(r.get("threads", [])), reverse=True):
         if len(json.dumps(result, separators=(",", ":")).encode("utf-8")) <= 128 * 1024:

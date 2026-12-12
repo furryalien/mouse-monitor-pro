@@ -68,7 +68,7 @@ The JSON's **`performance.samples`** contains all retained samples in the incide
 window, plus the first available rate interval spanning its end. Sampling runs
 roughly once per second, off the input and UI threads, only while stall recording is enabled.
 `offset_from_stall_ms` locates each sample relative to the event; `interval_ms` is
-the averaging window for rates. These averages can dilute a short spike and do
+the averaging window for PDH rates, **not per-process disk rates**. These averages can dilute a short spike and do
 not establish which process caused a stall.
 
 - `system`: total and per-logical-processor CPU utilization (bounded to 256 cores),
@@ -86,17 +86,32 @@ not establish which process caused a stall.
   candidates; `sampled_disk_Bps` ranks only that measured subset. A new or
   inaccessible process may have `null` rates. Missing data is not zero, and
   the original input incident is still saved if performance data is unavailable.
+  Disk queries run no more than once every two seconds; intervening samples have
+  `process_disk_status=skipped_cadence`, `null` rates and no disk ranking, not stale
+  values or false idle readings. Each row retains its own `disk_interval_ms` and
+  `disk_sample_perf_counter_s` (probe end); intervals over five seconds are rejected.
+  The bounded process-diagnostic cache is pruned after each disk pass, not during
+  skipped samples. Reuse is checked against exact native process creation time
+  under an open process handle; objects are released before COM shutdown.
+
+Samples also record sampler wall/CPU self-cost, PDH collection time, and disk
+probe count/total/maximum time, so diagnostic overhead is visible in the capture.
+These are collection costs, not continuous monitor CPU percentages.
 
 New recordings always include the **monitor process**, even when it is outside
 the top rankings. `monitor_threads` records its UI, hook, sampler and export
 native thread IDs and CPU rates where available, including both whole-machine
 and single-core percentages with their own sampling intervals.
 
-**`monitor.health_samples`** retains UI timer lateness, time spent in the UI
+**`monitor.health_samples`** retains UI timer lateness, elapsed wall time in the UI
 callback, input queue depth and oldest-event age, input-coverage state and listener
 liveness, sampled up to four times per second. Coverage changes are retained
 instead of erasing the preceding history. These measurements distinguish monitor
 backlog from an otherwise idle input stream, but do not replace a scheduling trace.
+The existing `ui_work_ms` field is **wall time**, including time the callback could
+not run; it must not be interpreted as CPU execution. `ui_cpu_ms` belongs to the same
+maximum-wall callback, not an independently selected CPU maximum. Windows thread CPU
+accounting can be coarse (about 15.6 ms); a zero value does not prove no CPU work.
 Coverage intervals include detector/configuration resets as well as unavailable
 input; a boundary alone is not evidence that Windows or the device lost input.
 
@@ -105,6 +120,12 @@ kind using an event ID, original Windows tick timestamp, hook receipt, enqueue a
 dequeue monotonic timestamps. The `clock` object provides a UTC/monotonic anchor
 and its measurement uncertainty. Windows tick timestamps wrap; they are not UTC.
 These records do not contain coordinates, button names or typed input.
+An additional capture-time anchor, native QPC frequency and trigger ticks support
+raw ETL alignment. `utc_anchor_difference_ms` exposes UTC drift from the initial
+anchor; viewer drift warnings account for both anchors' bracket uncertainty.
+`capture_anchor.source` distinguishes `etw_preflush` from `export_fallback`
+(JSON-write time when no pre-flush anchor exists).
+Original UTC event timestamps and filenames are never rewritten.
 
 **`session_context`** records the app version and source/executable SHA-256,
 Windows build, Python version/architecture, logical processor count and settings
@@ -154,8 +175,22 @@ include executable paths, command lines, security identifiers and system configu
 It is not restricted to the monitor's process. Review traces before sharing them.
 There is no keyboard, screenshot or network-payload provider in this profile.
 
-Open the ETL in **Windows Performance Analyzer**, using the JSON UTC trigger,
-QPC/UTC anchor and monitor PID/native thread IDs to correlate the incident. The
+After a successful ETW flush, the same background worker captures bounded identity
+evidence for the monitor and up to five recent top-CPU candidates. `etw.identities`
+retains process basenames, exact process/thread creation FILETIME ticks, lifetime
+thread CPU and up to three parent levels, with lifetime checks against reused parent
+PIDs. Changed thread owners, exited/inaccessible records and truncation are explicit.
+At most 256 threads are probed per selected process; the 64 highest lifetime-CPU
+threads are retained, within a 128 KiB identity budget. Ranking is not stall-time CPU.
+No executable paths, command lines or arbitrary thread descriptions are read or saved
+by this supplemental snapshot. It runs only after a saved ETL, not in the hook/UI
+or the continuous sampling loop. This is post-flush evidence, not historical
+rundown: validate creation times before associating IDs with retained ETW events.
+
+Open the ETL in **Windows Performance Analyzer**, using the JSON raw QPC trigger,
+fresh pre-flush UTC/QPC anchor and monitor PID/native thread IDs to correlate the incident.
+ETL header end times can disagree with retained event timestamps; use raw event QPC
+rather than the header's wall-clock bounds when clocks disagree. The
 offline HTML report and `--summary` show the companion filename and ETW status.
 JSON metadata includes the profile, allocated buffer size, flush timing/delay,
 file size and session-total event/buffer loss counters. The ETL is not trimmed to

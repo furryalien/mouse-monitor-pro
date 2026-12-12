@@ -265,9 +265,13 @@ def triage(d):
                      f"queue depth {fmt(peaks['queue_depth'], digits=0)}, oldest queued event "
                      f"{fmt(peaks['oldest_queued_age_ms'], ' ms')}. These peaks span the capture window, "
                      "not necessarily the trigger. A heartbeat gap is not proof of missing hardware input.")
-    skew = number(d.get("clock", {}).get("utc_anchor_difference_ms"))
-    if skew is not None and abs(skew) >= 50:
-        notes.append(f"UTC anchor drift: {fmt(skew, ' ms')} from session start to capture. "
+    clock = d.get("clock", {})
+    skew = number(clock.get("utc_anchor_difference_ms"))
+    uncertainty = sum(max(0, number(value) or 0) for value in (
+        clock.get("anchor_uncertainty_ms"), clock.get("capture_anchor", {}).get("anchor_uncertainty_ms")))
+    if skew is not None and abs(skew) >= 50 and abs(skew) > uncertainty:
+        notes.append(f"UTC anchor drift estimate: {fmt(skew, ' ms')} from session start to capture "
+                     f"(combined anchor uncertainty {fmt(uncertainty, ' ms')}). "
                      "Use raw QPC/monotonic timestamps to align the ETL; the original UTC trigger is unchanged.")
     for event in d.get("event_timings", []):
         notes.append(f"Correlated event {fmt(event.get('event_id'), digits=0)} "
@@ -340,6 +344,7 @@ def diagnostics_section(d):
     anchor = clock.get("capture_anchor", {})
     if anchor:
         blocks.append(table(["Capture clock detail", "Recorded value"], [
+            ["Anchor source", text(anchor.get("source", "not recorded"))],
             ["Fresh UTC / monotonic anchor (s)", text(anchor.get("utc_anchor", "n/a")) + " / " +
                 fmt(anchor.get("perf_counter_anchor_s"), digits=6)],
             ["Fresh anchor uncertainty", fmt(anchor.get("anchor_uncertainty_ms"), " ms", digits=4)],
@@ -347,6 +352,9 @@ def diagnostics_section(d):
                 text(clock.get("trigger_qpc_ticks", "n/a"))],
             ["UTC anchor difference from session start", fmt(clock.get("utc_anchor_difference_ms"), " ms", digits=3)],
         ]))
+    if clock.get("comparison_status") == "failed":
+        blocks.append("<p>Supplemental clock comparison failed: " +
+                      escape(text(clock.get("comparison_error", "unknown"))) + ".</p>")
     trace = d.get("etw")
     if trace:
         blocks.append("<h3>ETW flight recorder</h3>")
@@ -360,8 +368,10 @@ def diagnostics_section(d):
             ["Events / log buffers lost (session totals)", fmt(trace.get("events_lost"), digits=0) + " / " +
                 fmt(trace.get("log_buffers_lost"), digits=0)],
         ]))
+        clock_label = ("fresh pre-flush UTC/QPC anchor" if anchor.get("source") == "etw_preflush"
+                       else "UTC/QPC anchor (see recorded source)")
         blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Align raw QPC "
-                      "timestamps with trigger ticks and the fresh pre-flush UTC/QPC anchor where available; "
+                      f"timestamps with trigger ticks and the {clock_label} where available; "
                       "ETL header end times can disagree with retained event timestamps. Use monitor PID/thread IDs. Inspect CPU Usage "
                       "(Precise), DPC/ISR, disk I/O and hard faults. No sampled stacks are collected. "
                       "The ring overwrites old events: zero reported loss does not guarantee the "
