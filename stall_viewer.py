@@ -73,6 +73,13 @@ def load(path):
     for key in ("clock", "capture_window", "monitor", "session_context", "etw"):
         if not isinstance(data.get(key, {}), dict):
             raise ValueError(f"{key} must be an object")
+    identities = data.get("etw", {}).get("identities", {})
+    if not isinstance(identities, dict):
+        raise ValueError("identities must be an object")
+    for process in rows(identities, "processes"):
+        rows(process, "threads")
+    if not isinstance(data.get("clock", {}).get("capture_anchor", {}), dict):
+        raise ValueError("capture_anchor must be an object")
     monitor = data.get("monitor", {})
     rows(monitor, "health_samples")
     rows(monitor, "coverage_changes")
@@ -254,10 +261,14 @@ def triage(d):
         peaks = {key: max((n for h in health if (n := number(h.get(key))) is not None), default=None)
                  for key in ("ui_lateness_ms", "ui_work_ms", "queue_depth", "oldest_queued_age_ms")}
         notes.append(f"Monitor PID {fmt(monitor.get('pid'), digits=0)}: UI scheduling lateness peaked at "
-                     f"{fmt(peaks['ui_lateness_ms'], ' ms')}, UI work at {fmt(peaks['ui_work_ms'], ' ms')}; "
+                     f"{fmt(peaks['ui_lateness_ms'], ' ms')}, UI callback wall time at {fmt(peaks['ui_work_ms'], ' ms')}; "
                      f"queue depth {fmt(peaks['queue_depth'], digits=0)}, oldest queued event "
                      f"{fmt(peaks['oldest_queued_age_ms'], ' ms')}. These peaks span the capture window, "
                      "not necessarily the trigger. A heartbeat gap is not proof of missing hardware input.")
+    skew = number(d.get("clock", {}).get("utc_anchor_difference_ms"))
+    if skew is not None and abs(skew) >= 50:
+        notes.append(f"UTC anchor drift: {fmt(skew, ' ms')} from session start to capture. "
+                     "Use raw QPC/monotonic timestamps to align the ETL; the original UTC trigger is unchanged.")
     for event in d.get("event_timings", []):
         notes.append(f"Correlated event {fmt(event.get('event_id'), digits=0)} "
                      f"({text(event.get('input_type', 'unknown'))}): Windows delivery "
@@ -326,6 +337,16 @@ def diagnostics_section(d):
             fmt(clock.get("perf_counter_anchor_s"), digits=6)],
         ["Clock anchor uncertainty", fmt(clock.get("anchor_uncertainty_ms"), " ms", digits=4)],
     ])]
+    anchor = clock.get("capture_anchor", {})
+    if anchor:
+        blocks.append(table(["Capture clock detail", "Recorded value"], [
+            ["Fresh UTC / monotonic anchor (s)", text(anchor.get("utc_anchor", "n/a")) + " / " +
+                fmt(anchor.get("perf_counter_anchor_s"), digits=6)],
+            ["Fresh anchor uncertainty", fmt(anchor.get("anchor_uncertainty_ms"), " ms", digits=4)],
+            ["QPC frequency (Hz) / trigger ticks", text(clock.get("qpc_frequency_hz", "n/a")) + " / " +
+                text(clock.get("trigger_qpc_ticks", "n/a"))],
+            ["UTC anchor difference from session start", fmt(clock.get("utc_anchor_difference_ms"), " ms", digits=3)],
+        ]))
     trace = d.get("etw")
     if trace:
         blocks.append("<h3>ETW flight recorder</h3>")
@@ -339,12 +360,39 @@ def diagnostics_section(d):
             ["Events / log buffers lost (session totals)", fmt(trace.get("events_lost"), digits=0) + " / " +
                 fmt(trace.get("log_buffers_lost"), digits=0)],
         ]))
-        blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Correlate its UTC "
-                      "timeline with the JSON trigger and monitor PID/thread IDs. Inspect CPU Usage "
+        blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Align raw QPC "
+                      "timestamps with trigger ticks and the fresh pre-flush UTC/QPC anchor where available; "
+                      "ETL header end times can disagree with retained event timestamps. Use monitor PID/thread IDs. Inspect CPU Usage "
                       "(Precise), DPC/ISR, disk I/O and hard faults. No sampled stacks are collected. "
                       "The ring overwrites old events: zero reported loss does not guarantee the "
                       "trigger survived, a complete pre/post window, or complete process/image identity. "
                       "Stop/coverage boundaries do not trim the ETL.</p>")
+        identities = trace.get("identities", {})
+        if identities:
+            blocks.append(f"<h3>Post-flush process and thread identities</h3><p>Status: "
+                f"{escape(text(identities.get('status', 'unknown')))}; capture wall time "
+                f"{fmt(identities.get('capture_wall_ms'), ' ms')}. Observed after the ETW flush, not "
+                "historical rundown: match exact creation times before attributing a reused PID/TID. "
+                "Parent links marked reused or unverified must not establish ownership. "
+                "Thread selection uses lifetime CPU, not CPU during the stall.</p>")
+            blocks.append(table(["PID", "Name", "Creation FILETIME (100 ns UTC)", "Parent PID", "Parent validation",
+                                 "Status", "Threads shown / observed", "Truncated"], [[
+                fmt(p.get("pid"), digits=0), text(p.get("name", "unknown")),
+                text(p.get("created_filetime_100ns", "n/a")), fmt(p.get("parent_pid"), digits=0),
+                text(p.get("parent_status", "not followed")), text(p.get("status", "unknown")),
+                str(len(p.get("threads", []))) + " / " + fmt(p.get("observed_thread_count"), digits=0),
+                text(bool(p.get("threads_truncated") or p.get("thread_scan_truncated")))]
+                for p in identities.get("processes", [])]))
+            thread_rows = [[fmt(p.get("pid"), digits=0), fmt(t.get("tid"), digits=0),
+                text(t.get("created_filetime_100ns", "n/a")),
+                fmt(t.get("lifetime_cpu_100ns"), divisor=10000), text(t.get("status", "unknown"))]
+                for p in identities.get("processes", []) for t in p.get("threads", [])]
+            if thread_rows:
+                blocks.append("<details><summary>Thread lifetime evidence</summary>" +
+                    table(["PID", "TID", "Creation FILETIME (100 ns UTC)", "Lifetime CPU (ms)", "Status"],
+                          thread_rows) + "</details>")
+            if identities.get("size_truncated"):
+                blocks.append("<p>Identity evidence exceeded its byte budget; thread lists were truncated.</p>")
     events = d.get("event_timings", [])
     trigger = number(clock.get("trigger_perf_counter_s"))
     def relative(value):
@@ -364,12 +412,16 @@ def diagnostics_section(d):
     health = monitor.get("health_samples", [])
     if health:
         blocks.append("<details><summary>UI heartbeat and input queue history</summary><p>Sampled up to four "
-                      "times per second. Lateness is timer scheduling delay; UI work is time spent inside "
-                      "the callback. Peaks cover the preceding sampling interval. Queue measurements are "
+                      "times per second. Lateness is timer scheduling delay; callback wall time "
+                      "(legacy ui_work_ms) includes time not scheduled and is not CPU execution time. "
+                      "Paired CPU belongs to the same maximum-wall callback. Windows thread CPU accounting "
+                      "can be coarse (about 15.6 ms); a zero CPU reading does not prove no work. "
+                      "Peaks cover the preceding sampling interval. Queue measurements are "
                       "taken at loop entry. No input events does not imply a broken input stream.</p>")
-        blocks.append(table(["Offset (ms)", "UI late (ms)", "UI work (ms)", "Queue depth", "Oldest age (ms)",
+        blocks.append(table(["Offset (ms)", "UI late (ms)", "Callback wall (ms)", "Paired CPU (ms)", "Queue depth", "Oldest age (ms)",
                              "Coverage", "Listener alive"], [[fmt(h.get("offset_from_stall_ms")),
-            fmt(h.get("ui_lateness_ms")), fmt(h.get("ui_work_ms")), fmt(h.get("queue_depth"), digits=0),
+            fmt(h.get("ui_lateness_ms")), fmt(h.get("ui_work_ms")), fmt(h.get("ui_cpu_ms")),
+            fmt(h.get("queue_depth"), digits=0),
             fmt(h.get("oldest_queued_age_ms")), text(h.get("input_coverage", "unknown")),
             text(h.get("listener_alive") if h.get("listener_alive") is not None else "unknown")] for h in health]))
         blocks.append("</details>")
@@ -391,12 +443,19 @@ def resource_section(d):
     for s in samples:
         system, end, interval = s.get("system", {}), s["offset_from_stall_ms"], number(s.get("interval_ms"))
         position = f"{fmt(abs(end), ' ms')} {'before' if end < 0 else 'after'} trigger" if end else "At trigger"
-        window = (f"Rates averaged from {fmt(end-interval, ' ms')} to {fmt(end, ' ms')} relative to trigger"
+        window = (f"PDH rates averaged from {fmt(end-interval, ' ms')} to {fmt(end, ' ms')} relative to trigger"
                   if interval and interval > 0 else "Rate averaging interval unavailable")
         tag = "section" if overlaps(s) else "details"
         heading = f"<h3>{position}</h3>" if tag == "section" else f"<summary>{position}</summary>"
         blocks.append(f"<{tag}>{heading}<p>{window}. Collection: {fmt(s.get('collection_ms'), ' ms')}. "
                       f"{'This interval includes the trigger.' if overlaps(s) else ''}</p>")
+        if "sampler_wall_ms" in s:
+            blocks.append(f"<p>Sampler self-cost: {fmt(s.get('sampler_wall_ms'), ' ms')} wall / "
+                f"{fmt(s.get('sampler_cpu_ms'), ' ms')} CPU; PDH collection "
+                f"{fmt(s.get('pdh_collection_ms'), ' ms')}; disk probes "
+                f"{fmt(s.get('process_disk_probes'), digits=0)}, total "
+                f"{fmt(s.get('process_disk_collection_ms'), ' ms')}, slowest "
+                f"{fmt(s.get('process_disk_probe_max_ms'), ' ms')}. CPU accounting can be quantized.</p>")
         blocks.append(table(["System CPU", "RAM used", "RAM available", "Disk read", "Disk write"],
                             [[fmt(system.get("cpu_percent"), "%"), fmt(system.get("memory_used_percent"), "%"),
                               fmt(system.get("memory_available_bytes"), " GiB", MIB*1024),
@@ -427,12 +486,23 @@ def resource_section(d):
         procs = sorted(s.get("processes", []), key=lambda p: (number(p.get("cpu_percent")) is None,
                        -(number(p.get("cpu_percent")) or 0)))
         blocks.append(f"<h4>Selected processes &middot; {len(procs)} shown / {fmt(s.get('observed_process_count'), digits=0)} observed</h4>")
+        blocks.append(f"<p>Process disk status: {escape(text(s.get('process_disk_status', 'not recorded')))}. "
+                      "Disk rates use their own interval ending at each disk probe, not the PDH interval "
+                      "above. Skipped or unavailable disk readings are n/a, not zero. Probe end offset "
+                      "is relative to this sample timestamp.</p>")
+        trigger = number(d.get("clock", {}).get("trigger_perf_counter_s"))
+        def disk_offset(p):
+            probe = number(p.get("disk_sample_perf_counter_s"))
+            return fmt((probe - trigger) * 1000 - end) if probe is not None and trigger is not None else "n/a"
         blocks.append(table(["Process", "PID", "CPU %", "RAM MiB", "Disk read MiB/s", "Disk write MiB/s",
+                             "Disk interval (ms)", "Disk probe end offset (ms)", "Disk status",
                              "I/O read MiB/s", "I/O write MiB/s", "Counter status"],
                             [[text(p.get("name", "unknown")) + (" (monitor)" if p.get("is_monitor") else ""), fmt(p.get("pid"), digits=0),
                               fmt(p.get("cpu_percent"), digits=2), fmt(p.get("working_set_bytes"), divisor=MIB),
+                              *[fmt(p.get(k), divisor=MIB, digits=3) for k in ("disk_read_Bps", "disk_write_Bps")],
+                              fmt(p.get("disk_interval_ms")), disk_offset(p), text(p.get("disk_status", "not recorded")),
                               *[fmt(p.get(k), divisor=MIB, digits=3) for k in
-                                ("disk_read_Bps", "disk_write_Bps", "io_read_Bps", "io_write_Bps")],
+                                ("io_read_Bps", "io_write_Bps")],
                               text(p.get("status", "sampled; n/a fields unavailable"))]
                              for p in procs]) if procs else "<p>No per-process counters available.</p>")
         blocks.append(f"</{tag}>")

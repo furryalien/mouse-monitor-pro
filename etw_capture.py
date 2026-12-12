@@ -3,7 +3,10 @@ import atexit
 import ctypes
 from ctypes import wintypes
 from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
 import logging
+import math
 import os
 import threading
 import time
@@ -57,6 +60,184 @@ _advapi.StartTraceW.restype = wintypes.ULONG
 _advapi.ControlTraceW.argtypes = [
     ctypes.c_ulonglong, wintypes.LPCWSTR, ctypes.POINTER(TraceProperties), wintypes.ULONG]
 _advapi.ControlTraceW.restype = wintypes.ULONG
+
+
+_kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel.QueryPerformanceFrequency.argtypes = [ctypes.POINTER(ctypes.c_longlong)]
+_kernel.QueryPerformanceFrequency.restype = wintypes.BOOL
+for _name in ("GetProcessTimes", "GetThreadTimes"):
+    _function = getattr(_kernel, _name)
+    _function.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    _function.restype = wintypes.BOOL
+
+
+def clock_snapshot():
+    before = time.perf_counter()
+    utc = datetime.now(timezone.utc).isoformat()
+    after = time.perf_counter()
+    anchor = (before + after) / 2
+    frequency = ctypes.c_longlong()
+    available = _kernel.QueryPerformanceFrequency(ctypes.byref(frequency)) and frequency.value > 0
+    valid = math.isfinite(anchor) and math.isfinite(after - before) and after >= before
+    return {"utc_anchor": utc, "perf_counter_anchor_s": anchor if valid else None,
+            "anchor_uncertainty_ms": (after - before) * 500 if valid else None,
+            "qpc_frequency_hz": frequency.value if available else None,
+            "qpc_ticks": round(anchor * frequency.value) if available and valid else None,
+            "status": "available" if available and valid else "clock_unavailable"}
+
+
+def _native_times(handle, function):
+    values = [wintypes.FILETIME() for _ in range(4)]
+    if not function(int(handle), *(ctypes.byref(value) for value in values)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return tuple(value.dwHighDateTime << 32 | value.dwLowDateTime for value in values)
+
+
+def process_creation_time(handle):
+    return _native_times(handle, _kernel.GetProcessTimes)[0]
+
+
+class ProcessEntry(ctypes.Structure):
+    _fields_ = [(name, kind) for name, kind in (
+        ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+        ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t),
+        ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+        ("parent_pid", wintypes.DWORD), ("priority", wintypes.LONG),
+        ("flags", wintypes.DWORD), ("name", ctypes.c_wchar * 260))]
+
+
+class ThreadEntry(ctypes.Structure):
+    _fields_ = [(name, kind) for name, kind in (
+        ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+        ("tid", wintypes.DWORD), ("pid", wintypes.DWORD),
+        ("priority", wintypes.LONG), ("delta", wintypes.LONG),
+        ("flags", wintypes.DWORD))]
+
+
+_kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel.CloseHandle.restype = wintypes.BOOL
+_kernel.GetProcessIdOfThread.argtypes = [wintypes.HANDLE]
+_kernel.GetProcessIdOfThread.restype = wintypes.DWORD
+for _prefix, _entry in (("Process", ProcessEntry), ("Thread", ThreadEntry)):
+    for _suffix in ("First", "Next"):
+        _function = getattr(_kernel, _prefix + "32" + _suffix + ("W" if _prefix == "Process" else ""))
+        _function.argtypes = [wintypes.HANDLE, ctypes.POINTER(_entry)]
+        _function.restype = wintypes.BOOL
+
+
+def _snapshot_entries(handle, entry_type, prefix):
+    entry = entry_type()
+    entry.dwSize = ctypes.sizeof(entry)
+    suffix = "W" if prefix == "Process" else ""
+    first = getattr(_kernel, prefix + "32First" + suffix)
+    following = getattr(_kernel, prefix + "32Next" + suffix)
+    success = first(handle, ctypes.byref(entry))
+    while success:
+        yield {name: getattr(entry, name) for name, _ in entry_type._fields_}
+        success = following(handle, ctypes.byref(entry))
+    error = ctypes.get_last_error()
+    if error != 18:  # ERROR_NO_MORE_FILES
+        raise ctypes.WinError(error)
+
+
+def capture_identities(process_ids):
+    """Bounded, post-flush identity evidence; never read paths or thread descriptions."""
+    selected = list(dict.fromkeys(pid for pid in process_ids if type(pid) is int and pid > 0))[:6]
+    began = time.perf_counter()
+    result = {"status": "available", "clock": clock_snapshot(), "processes": [],
+              "max_threads_per_process": 64, "max_thread_probes_per_process": 256}
+    handle = _kernel.CreateToolhelp32Snapshot(0x6, 0)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        logging.warning("Stall identity snapshot unavailable: %s", error)
+        return dict(result, status="snapshot_unavailable", error=error)
+    try:
+        processes = {row["pid"]: row for row in _snapshot_entries(handle, ProcessEntry, "Process")}
+        threads = {pid: [] for pid in selected}
+        counts = {pid: 0 for pid in selected}
+        for row in _snapshot_entries(handle, ThreadEntry, "Thread"):
+            pid = row["pid"]
+            if pid in threads:
+                counts[pid] += 1
+                if len(threads[pid]) < 256:
+                    threads[pid].append(row["tid"])
+    except OSError as error:
+        logging.warning("Stall identity enumeration failed: %s", error)
+        return dict(result, status="snapshot_failed", error=str(error))
+    finally:
+        _kernel.CloseHandle(handle)
+
+    identities = {}
+
+    def process(pid):
+        if pid in identities:
+            return identities[pid]
+        entry = processes.get(pid)
+        row = {"pid": pid, "status": "exited" if entry is None else "unavailable"}
+        identities[pid] = row
+        if entry is not None:
+            row.update(name=os.path.basename(entry["name"]), parent_pid=entry["parent_pid"])
+            try:
+                native = win32api.OpenProcess(0x1000, False, pid)
+                try:
+                    row.update(status="available", created_filetime_100ns=process_creation_time(native))
+                finally:
+                    native.Close()
+            except (OSError, pywintypes.error) as error:
+                row["error"] = getattr(error, "winerror", None) or str(error)[:64]
+        return row
+
+    for pid in selected:
+        row = process(pid)
+        captured = []
+        for tid in threads[pid]:
+            thread = {"tid": tid, "status": "unavailable"}
+            try:
+                native = win32api.OpenThread(0x0800, False, tid)
+                try:
+                    owner = _kernel.GetProcessIdOfThread(int(native))
+                    if not owner:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    if owner != pid:
+                        thread["status"] = "owner_changed"
+                    else:
+                        created, _, kernel, user = _native_times(native, _kernel.GetThreadTimes)
+                        thread.update(status="available", created_filetime_100ns=created,
+                                      lifetime_cpu_100ns=kernel + user)
+                finally:
+                    native.Close()
+            except (OSError, pywintypes.error) as error:
+                thread["error"] = getattr(error, "winerror", None) or str(error)[:64]
+            captured.append(thread)
+        captured.sort(key=lambda t: (-t.get("lifetime_cpu_100ns", 0), t["tid"]))
+        row.update(threads=captured[:64], observed_thread_count=counts[pid],
+                   threads_truncated=counts[pid] > 64, thread_scan_truncated=counts[pid] > 256)
+        child = row
+        for _ in range(3):
+            parent_pid = child.get("parent_pid")
+            if not parent_pid or parent_pid == child["pid"]:
+                break
+            parent = process(parent_pid)
+            if ("created_filetime_100ns" not in parent or "created_filetime_100ns" not in child):
+                child["parent_status"] = "unverified"
+                break
+            if parent["created_filetime_100ns"] > child["created_filetime_100ns"]:
+                child["parent_status"] = "reused_pid"
+                break
+            child["parent_status"] = "verified_lifetime"
+            child = parent
+    result["processes"] = list(identities.values())
+    result["selected_pids"] = selected
+    result["capture_wall_ms"] = round((time.perf_counter() - began) * 1000, 2)
+    for row in sorted(result["processes"], key=lambda r: len(r.get("threads", [])), reverse=True):
+        if len(json.dumps(result, separators=(",", ":")).encode("utf-8")) <= 128 * 1024:
+            break
+        row["threads"] = []
+        row["threads_truncated"] = True
+        result["size_truncated"] = True
+    return result
 
 
 def properties(path=None, *, starting=False):
@@ -156,6 +337,7 @@ class LightEtwRecorder:
                 # Keep the session running so overlapping incidents retain history.
                 with profiling_privilege():
                     buf = properties(os.path.abspath(path))
+                    report["clock_anchor"] = clock_snapshot()
                     began = time.perf_counter()
                     check(_advapi.ControlTraceW(
                         self.handle, None, ctypes.byref(buf.properties), 3))

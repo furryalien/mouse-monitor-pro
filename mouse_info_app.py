@@ -36,7 +36,7 @@ from win32com.shell import shell, shellcon
 from collections import deque
 
 if getattr(sys, "frozen", False):
-    from etw_capture import LightEtwRecorder
+    from etw_capture import LightEtwRecorder, capture_identities, clock_snapshot, process_creation_time
 else:
     # -I excludes the script directory. Load only this sibling, not cwd/PYTHONPATH.
     _etw_spec = importlib.util.spec_from_file_location(
@@ -44,6 +44,9 @@ else:
     _etw_module = importlib.util.module_from_spec(_etw_spec)
     _etw_spec.loader.exec_module(_etw_module)
     LightEtwRecorder = _etw_module.LightEtwRecorder
+    capture_identities = _etw_module.capture_identities
+    clock_snapshot = _etw_module.clock_snapshot
+    process_creation_time = _etw_module.process_creation_time
 
 def data_dir():
     """Resolve the per-user export root without creating or probing files."""
@@ -270,6 +273,7 @@ class StallDetector:
         self.session_context = {}
         self.next_health = start
         self.health_lateness = self.health_duration = 0.0
+        self.health_cpu = None
         self.closed = threading.Event()
         self.closed_at = None
         self.bins_floor = self.health_floor = self.coverage_floor = start
@@ -289,13 +293,17 @@ class StallDetector:
                 self.coverage.append(change)
             self.unavailable_since = (since, reason) if unavailable else None
 
-    def heartbeat(self, now, lateness_ms, duration_ms, queue_depth, oldest_age_ms, notice, listener_alive):
+    def heartbeat(self, now, lateness_ms, duration_ms, queue_depth, oldest_age_ms, notice, listener_alive,
+                  cpu_ms=None):
         self.health_lateness = max(self.health_lateness, lateness_ms)
-        self.health_duration = max(self.health_duration, duration_ms)
+        if duration_ms >= self.health_duration:
+            self.health_duration = duration_ms
+            self.health_cpu = cpu_ms
         if now < self.next_health:
             return
         entry = {"ui_lateness_ms": round(self.health_lateness, 2),
                  "ui_work_ms": round(self.health_duration, 2),
+                 "ui_cpu_ms": round(self.health_cpu, 2) if self.health_cpu is not None else None,
                  "queue_depth": queue_depth, "oldest_queued_age_ms": oldest_age_ms,
                  "input_coverage": notice or "available", "listener_alive": listener_alive}
         with self.history_lock:
@@ -304,6 +312,7 @@ class StallDetector:
             self.health.append((now, entry))
         self.next_health = now + .25
         self.health_lateness = self.health_duration = 0.0
+        self.health_cpu = None
 
     def close(self, now):
         with self.history_changed:
@@ -475,6 +484,7 @@ class StallDetector:
 class PerformanceSampler:
     """Keep recent Windows samples in memory only while stall capture is enabled."""
     PERIOD = 1.0
+    DISK_PERIOD = 2.0
     TOP = 5
     PROCESS_COUNTERS = {"cpu_percent": "% Processor Time", "working_set_bytes": "Working Set",
                         "io_read_Bps": "IO Read Bytes/sec", "io_write_Bps": "IO Write Bytes/sec"}
@@ -496,6 +506,7 @@ class PerformanceSampler:
         self.stop_event = threading.Event()
         self.state = "warming_up"
         self.disk_baseline = {}
+        self.disk_info_cache = {}
         self.previous_instances = {}
         self.logical_cpus = os.cpu_count() or 1
         self.monitor_pid = os.getpid()
@@ -538,13 +549,27 @@ class PerformanceSampler:
         if self.disk_provider is None:
             return None
         try:
-            proc = self.disk_provider(pid)
-            if proc:
+            handle = win32api.OpenProcess(0x1000, False, pid)
+            try:
+                created = process_creation_time(handle)
+                cached = self.disk_info_cache.get(pid)
+                if cached is None or cached[0] != created:
+                    self.disk_info_cache.pop(pid, None)
+                    proc = self.disk_provider(pid)
+                    if proc is None:
+                        return None
+                    self.disk_info_cache[pid] = (created, proc)
+                else:
+                    proc = cached[1]
                 report = proc.disk_usage.get_report()
-                if report:
-                    return (proc.process_start_time, time.perf_counter(),
+                if report is not None:
+                    return (created, time.perf_counter(),
                             report.bytes_read_count, report.bytes_written_count)
-        except (OSError, RuntimeError, OverflowError, ValueError):
+                self.disk_info_cache.pop(pid, None)
+            finally:
+                handle.Close()
+        except (OSError, pywintypes.error, RuntimeError, OverflowError, ValueError):
+            self.disk_info_cache.pop(pid, None)
             pass  # Exited or inaccessible; never request more privileges.
         return None
 
@@ -553,7 +578,7 @@ class PerformanceSampler:
         return [r["pid"] for r in sorted((r for r in rows if score(r) > 0),
                                           key=lambda r: (-score(r), r["pid"]))[:cls.TOP]]
 
-    def _process_rows(self, ids, metrics, warmed):
+    def _process_rows(self, ids, metrics, warmed, *, collect_disk=True):
         rows = {}
         for instance, raw_pid in ids.items():
             pid = int(raw_pid)
@@ -572,7 +597,9 @@ class PerformanceSampler:
                     row[key] = round(min(100, value / self.logical_cpus), 2)
                 else:
                     row[key] = round(value)
-            row.update(disk_read_Bps=None, disk_write_Bps=None, disk_interval_ms=None)
+            row.update(disk_read_Bps=None, disk_write_Bps=None, disk_interval_ms=None,
+                       disk_sample_perf_counter_s=None,
+                       disk_status="not_selected" if collect_disk else "skipped_cadence")
             rows[pid] = row
         self.previous_instances = ids
         observed_count = len(rows)
@@ -582,26 +609,42 @@ class PerformanceSampler:
         current = set().union(*rankings.values())
         if self.monitor_pid in rows:
             current.add(self.monitor_pid)
-        new_baseline = {}
-        for pid in (current | self.disk_baseline.keys()) & rows.keys():
+        new_baseline = {} if collect_disk else self.disk_baseline
+        candidates = (current | self.disk_baseline.keys()) & rows.keys()
+        disk_began = time.perf_counter()
+        probe_count, probe_max_ms = 0, 0.0
+        for pid in sorted(candidates) if collect_disk else ():
             if self.stop_event.is_set():
                 break
+            probe_began = time.perf_counter()
             sample = self._disk_counts(pid)
+            probe_count += 1
+            probe_max_ms = max(probe_max_ms, (time.perf_counter() - probe_began) * 1000)
             if sample is None:
+                rows[pid]["disk_status"] = ("provider_unavailable" if self.disk_provider is None
+                                            else "process_unavailable")
                 continue
+            rows[pid].update(disk_status="warming_up", disk_sample_perf_counter_s=sample[1])
             if pid in current:
                 new_baseline[pid] = sample
             prev = self.disk_baseline.get(pid)
             if prev is None or prev[0] != sample[0]:
                 continue
             dt = sample[1] - prev[1]
-            if 0 < dt <= 3 and sample[2] >= prev[2] and sample[3] >= prev[3]:
+            if 0 < dt <= 5 and sample[2] >= prev[2] and sample[3] >= prev[3]:
                 rows[pid].update(disk_read_Bps=round((sample[2] - prev[2]) / dt),
                                  disk_write_Bps=round((sample[3] - prev[3]) / dt),
-                                 disk_interval_ms=round(dt * 1000))
+                                 disk_interval_ms=round(dt * 1000),
+                                 disk_status="sampled")
+            else:
+                rows[pid]["disk_status"] = "interval_or_counter_reset"
+        disk_wall_ms = (time.perf_counter() - disk_began) * 1000
         self.disk_baseline = new_baseline
-        rankings["sampled_disk_Bps"] = self._top(rows.values(), lambda r: (r["disk_read_Bps"] or 0) + (r["disk_write_Bps"] or 0))
-        selected = dict.fromkeys(pid for group in rankings.values() for pid in group)
+        self.disk_info_cache = {pid: value for pid, value in self.disk_info_cache.items()
+                                if pid in current}
+        rankings["sampled_disk_Bps"] = (self._top(rows.values(),
+            lambda r: (r["disk_read_Bps"] or 0) + (r["disk_write_Bps"] or 0)) if collect_disk else None)
+        selected = dict.fromkeys(pid for group in rankings.values() for pid in group or ())
         selected[self.monitor_pid] = None
         if self.monitor_pid not in rows:
             rows[self.monitor_pid] = {"pid": self.monitor_pid, "name": "MouseMonitorPro",
@@ -609,6 +652,10 @@ class PerformanceSampler:
                 "status": "process_counters_unavailable"}
         rows[self.monitor_pid]["is_monitor"] = True
         return {"observed_process_count": observed_count, "top_pids": rankings,
+                "process_disk_status": ("provider_unavailable" if self.disk_provider is None else
+                                        "sampled" if collect_disk else "skipped_cadence"),
+                "process_disk_probes": probe_count, "process_disk_collection_ms": round(disk_wall_ms, 2),
+                "process_disk_probe_max_ms": round(probe_max_ms, 2),
                 "processes": [rows[pid] for pid in selected]}
 
     def _thread_rows(self, now):
@@ -669,7 +716,9 @@ class PerformanceSampler:
             system = {k: self._counter(query, v) for k, v in self.SYSTEM_COUNTERS.items()}
             per_core = self._counter(query, r"\Processor Information(*)\% Processor Time")
             previous = None
+            next_disk = 0.0
             while not self.stop_event.is_set():
+                began, cpu_began = time.perf_counter(), time.thread_time()
                 win32pdh.CollectQueryData(query)
                 end = time.perf_counter()
                 warmed = previous is not None and end - previous <= 3
@@ -689,8 +738,14 @@ class PerformanceSampler:
                                   memory_used_bytes=mem["TotalPhys"] - mem["AvailPhys"])
                 except pywintypes.error:
                     totals.update(memory_used_percent=None, memory_total_bytes=None, memory_available_bytes=None, memory_used_bytes=None)
+                process_began = time.perf_counter()
+                collect_disk = end >= next_disk
                 sample = self._process_rows(self._value(ids, True),
-                                            {k: self._value(h, True) for k, h in counters.items()}, warmed)
+                    {k: self._value(h, True) for k, h in counters.items()}, warmed,
+                    collect_disk=collect_disk)
+                if collect_disk:
+                    next_disk = end + self.DISK_PERIOD
+                sample["process_collection_ms"] = round((time.perf_counter() - process_began) * 1000, 2)
                 sample["system"] = totals
                 thread_time = time.perf_counter()
                 sample["monitor_threads"] = self._thread_rows(thread_time)
@@ -698,6 +753,9 @@ class PerformanceSampler:
                 sample["process_disk_provider_available"] = self.disk_provider is not None
                 sample["interval_ms"] = round((end - previous) * 1000) if warmed else None
                 sample["collection_ms"] = round((time.perf_counter() - end) * 1000)
+                sample["pdh_collection_ms"] = round((end - began) * 1000, 2)
+                sample["sampler_wall_ms"] = round((time.perf_counter() - began) * 1000, 2)
+                sample["sampler_cpu_ms"] = round((time.thread_time() - cpu_began) * 1000, 2)
                 with self.changed:
                     if len(self.samples) == self.samples.maxlen:
                         self.history_floor = self.samples[0][0]
@@ -707,6 +765,7 @@ class PerformanceSampler:
                 previous = end
                 self.stop_event.wait(max(.25, self.PERIOD - (time.perf_counter() - end)))
         finally:
+            self.disk_info_cache.clear()
             win32pdh.CloseQuery(query)
 
     def for_incident(self, at, end=None):
@@ -733,11 +792,15 @@ def merge_time_rows(before, after, key):
     return sorted({row[key]: row for row in [*before, *after]}.values(), key=lambda row: row[key])
 
 
-def save_stall_trace(event_utc, event_time, cutoff, etw):
+def save_stall_trace(event_utc, event_time, cutoff, etw, process_ids=(), sample_offsets=()):
     directory = export_dir("stalls")
     stamp = datetime.fromisoformat(event_utc).strftime("%Y%m%d_%H%M%S_%fZ")
     path = unique_path(directory, "stall_" + stamp, ".etl")
-    return etw.snapshot(path, event_time, cutoff)
+    report = etw.snapshot(path, event_time, cutoff)
+    if report.get("status") == "saved":
+        report["identities"] = capture_identities(process_ids)
+        report["identities"]["selection_sample_offsets_ms"] = list(sample_offsets)
+    return report
 
 
 def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_future=None):
@@ -781,6 +844,20 @@ def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_f
         except OSError as error:
             logging.exception("Could not export stall ETW trace")
             snapshot["etw"] = {"status": "snapshot_failed", "error": str(error)}
+    if "clock" in snapshot:
+        anchor = snapshot.get("etw", {}).get("clock_anchor") or clock_snapshot()
+        snapshot["clock"]["capture_anchor"] = anchor
+        frequency = anchor.get("qpc_frequency_hz")
+        trigger = snapshot["clock"].get("trigger_perf_counter_s")
+        if (type(frequency) is int and frequency > 0 and type(trigger) in (float, int)
+                and math.isfinite(trigger)):
+            snapshot["clock"].update(qpc_frequency_hz=frequency, trigger_qpc_ticks=round(trigger * frequency))
+        perf = anchor.get("perf_counter_anchor_s")
+        if perf is not None and math.isfinite(perf):
+            expected = (datetime.fromisoformat(snapshot["clock"]["utc_anchor"]) +
+                        timedelta(seconds=perf - snapshot["clock"]["perf_counter_anchor_s"]))
+            skew = (datetime.fromisoformat(anchor["utc_anchor"]) - expected).total_seconds() * 1000
+            snapshot["clock"]["utc_anchor_difference_ms"] = round(skew, 3) if math.isfinite(skew) else None
     payload = json.dumps(snapshot, separators=(",", ":"), allow_nan=False)
     if len(payload.encode("utf-8")) + 1 > STALL_SNAPSHOT_LIMIT:
         raise OSError("Stall snapshot exceeds the 2 MiB limit")
@@ -3126,6 +3203,7 @@ class MainControlPanel:
             return
         loop_start = time.perf_counter() if self.stalls is not None else None
         if loop_start is not None:
+            cpu_start = time.thread_time()
             lateness = max(0, loop_start - (self.ui_loop_due or loop_start)) * 1000
             depth, oldest = self.input_queue_health(loop_start)
         self.run_thread_commands()
@@ -3144,7 +3222,8 @@ class MainControlPanel:
             end = time.perf_counter()
             alive = self.listener.is_alive() if isinstance(self.listener, threading.Thread) else None
             self.stalls.heartbeat(end, lateness, (end - loop_start) * 1000,
-                                  depth, oldest, self.input_notice, alive)
+                                  depth, oldest, self.input_notice, alive,
+                                  cpu_ms=max(0, time.thread_time() - cpu_start) * 1000)
             self.ui_loop_due = end + .01
         else:
             self.ui_loop_due = None
@@ -3272,8 +3351,15 @@ class MainControlPanel:
             cutoff = snapshot.get("capture_end_perf_counter_s")
             snapshot["performance"] = self.stall_performance.for_incident(
                 event_time, end=time.perf_counter() if cutoff is None else cutoff)
+            samples = snapshot["performance"].get("samples", [])
+            nearby = [s for s in samples if -3000 <= s["offset_from_stall_ms"] <= 1000]
+            process_ids = [os.getpid()]
+            for sample in sorted(nearby, key=lambda s: abs(s["offset_from_stall_ms"])):
+                process_ids.extend(sample.get("top_pids", {}).get("cpu_percent", []))
+            process_ids = list(dict.fromkeys(process_ids))[:6]
             trace = (self.stall_trace_writer.submit(save_stall_trace, snapshot["event_utc"],
-                                                    event_time, cutoff, self.stall_etw)
+                event_time, cutoff, self.stall_etw, process_ids,
+                [s["offset_from_stall_ms"] for s in nearby])
                      if self.stall_trace_writer is not None else None)
             future = self.stall_writer.submit(save_stall, snapshot, self.stall_performance,
                                               event_time, self.stalls, trace)
