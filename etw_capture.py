@@ -1,4 +1,4 @@
-"""Opt-in, memory-only system ETW flight recorder for suspected input stalls."""
+"""Opt-in, memory-only system ETW wait-stack recorder for suspected input stalls."""
 import atexit
 import ctypes
 from ctypes import wintypes
@@ -10,6 +10,7 @@ import math
 import os
 import threading
 import time
+import uuid
 
 import pywintypes
 import win32api
@@ -45,9 +46,39 @@ class TraceBuffer(ctypes.Structure):
                 ("file_name", ctypes.c_wchar * 1024)]
 
 
+class Guid(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.ULONG), ("Data2", wintypes.USHORT),
+                ("Data3", wintypes.USHORT), ("Data4", ctypes.c_ubyte * 8)]
+
+    @classmethod
+    def parse(cls, value):
+        return cls.from_buffer_copy(uuid.UUID(value).bytes_le)
+
+
+class ClassicEventId(ctypes.Structure):
+    _fields_ = [("EventGuid", Guid), ("Type", ctypes.c_ubyte),
+                ("Reserved", ctypes.c_ubyte * 7)]
+
+
+class EventFilterDescriptor(ctypes.Structure):
+    _fields_ = [("Ptr", ctypes.c_ulonglong), ("Size", wintypes.ULONG),
+                ("Type", wintypes.ULONG)]
+
+
+class EnableTraceParameters(ctypes.Structure):
+    _fields_ = [("Version", wintypes.ULONG), ("EnableProperty", wintypes.ULONG),
+                ("ControlFlags", wintypes.ULONG), ("SourceId", Guid),
+                ("EnableFilterDesc", ctypes.POINTER(EventFilterDescriptor)),
+                ("FilterDescCount", wintypes.ULONG)]
+
+
 # Process/thread/image identity, CSwitch/ReadyThread, DPC/ISR, disk start/end,
-# and hard faults. No sampled profiling, stack walking, network or file-name I/O.
-ENABLE_FLAGS = 0x00002D77
+# disk filename mappings and hard faults. No sampled profiling or verbose file I/O.
+ENABLE_FLAGS = 0x00002F77
+PROFILE = "wait-stacks-v2"
+THREAD_GUID = Guid.parse("3d6fa8d1-fe05-11d0-9dda-00c04fd7ba7c")
+SYSTEM_TRACE_GUID = Guid.parse("9e814aad-3204-11d2-9a82-006008a86939")
+STACK_EVENTS = (("Thread/CSwitch", 36), ("Dispatcher/ReadyThread", 50))
 LOG_MODE = 0x02000400  # SYSTEM_LOGGER_MODE | BUFFERING_MODE
 SESSION_NAME = "MouseMonitorPro.StallTrace"
 BUFFER_KIB = 64
@@ -60,6 +91,14 @@ _advapi.StartTraceW.restype = wintypes.ULONG
 _advapi.ControlTraceW.argtypes = [
     ctypes.c_ulonglong, wintypes.LPCWSTR, ctypes.POINTER(TraceProperties), wintypes.ULONG]
 _advapi.ControlTraceW.restype = wintypes.ULONG
+_advapi.TraceSetInformation.argtypes = [
+    ctypes.c_ulonglong, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
+_advapi.TraceSetInformation.restype = wintypes.ULONG
+_advapi.EnableTraceEx2.argtypes = [
+    ctypes.c_ulonglong, ctypes.POINTER(Guid), wintypes.ULONG, ctypes.c_ubyte,
+    ctypes.c_ulonglong, ctypes.c_ulonglong, wintypes.ULONG,
+    ctypes.POINTER(EnableTraceParameters)]
+_advapi.EnableTraceEx2.restype = wintypes.ULONG
 
 
 _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -291,6 +330,7 @@ class LightEtwRecorder:
         self.status = "not_started"
         self.error = None
         self.started = None
+        self.stacks_enabled = False
         self.memory_bytes = BUFFER_KIB * BUFFER_COUNT * 1024
 
     def _failed(self, operation, error):
@@ -302,6 +342,8 @@ class LightEtwRecorder:
         with self.lock:
             if self.handle.value:
                 return
+            self.stacks_enabled = False
+            self.started = None
             try:
                 buf = properties(starting=True)
                 handle = ctypes.c_ulonglong()
@@ -310,26 +352,51 @@ class LightEtwRecorder:
                         ctypes.byref(handle), SESSION_NAME, ctypes.byref(buf.properties)))
                     self.handle = handle
                     atexit.register(self.stop)
+                    events = (ClassicEventId * len(STACK_EVENTS))(
+                        *(ClassicEventId(THREAD_GUID, opcode) for _, opcode in STACK_EVENTS))
+                    check(_advapi.TraceSetInformation(
+                        self.handle, 3, ctypes.byref(events), ctypes.sizeof(events)))
+                    self.stacks_enabled = True
                 self.started = time.perf_counter()
                 self.memory_bytes = (buf.properties.BufferSize *
                                      buf.properties.NumberOfBuffers * 1024)
                 self.status, self.error = "recording", None
             except (OSError, pywintypes.error) as error:
                 self._failed("start", error)
+                try:
+                    self._stop_owned_session()
+                except (OSError, pywintypes.error) as cleanup_error:
+                    logging.error("ETW start cleanup failed: %s", cleanup_error)
+                    self.error += "; cleanup failed: " + str(cleanup_error)
 
     def report(self):
         return {"status": self.status, "error": self.error, "session_name": SESSION_NAME,
-                "profile": "light-scheduling-v1", "enable_flags": ENABLE_FLAGS,
+                "profile": PROFILE, "enable_flags": ENABLE_FLAGS,
+                "stack_walk_events": [name for name, _ in STACK_EVENTS],
+                "stack_walks_enabled": self.stacks_enabled,
+                "filename_mappings": True,
+                "rundown": "Process/thread/image/file identity requested before each flush",
                 "clock": "QPC", "buffer_bytes": self.memory_bytes,
                 "session_start_perf_counter_s": self.started,
-                "history": "Memory ring; oldest events overwritten. Duration is not guaranteed."}
+                "history": "Memory ring; stacks and rundown shorten history. Duration is not guaranteed."}
+
+    def _capture_rundown(self):
+        # TRACEHANDLE routes system-provider capture-state to our session only.
+        descriptor = EventFilterDescriptor(
+            ctypes.addressof(self.handle), ctypes.sizeof(self.handle), 0x80000002)
+        params = EnableTraceParameters(
+            Version=2, EnableFilterDesc=ctypes.pointer(descriptor), FilterDescCount=1)
+        # CAPTURE_STATE with keyword 2 requests DCEnd identity rundown.
+        check(_advapi.EnableTraceEx2(
+            self.handle, ctypes.byref(SYSTEM_TRACE_GUID), 2, 0, 2, 0, 5000,
+            ctypes.byref(params)))
 
     def snapshot(self, path, event_time, cutoff=None):
         with self.lock:
             report = self.report()
             report["trigger_perf_counter_s"] = event_time
             report["requested_end_perf_counter_s"] = cutoff
-            if not self.handle.value:
+            if not self.handle.value or not self.stacks_enabled:
                 return report
             try:
                 # FLUSH accepts the destination for a buffering-mode session.
@@ -338,6 +405,16 @@ class LightEtwRecorder:
                     buf = properties(os.path.abspath(path))
                     report["clock_anchor"] = clock_snapshot()
                     began = time.perf_counter()
+                    rundown_error = None
+                    try:
+                        self._capture_rundown()
+                        report["rundown_status"] = "requested"
+                    except (OSError, pywintypes.error) as error:
+                        rundown_error = "ETW rundown failed: " + str(error)
+                        logging.error("%s", rundown_error)
+                        report.update(rundown_status="failed", rundown_error=str(error))
+                    flush_began = time.perf_counter()
+                    report["rundown_duration_ms"] = round((flush_began - began) * 1000, 1)
                     check(_advapi.ControlTraceW(
                         self.handle, None, ctypes.byref(buf.properties), 3))
                 finished = time.perf_counter()
@@ -345,32 +422,39 @@ class LightEtwRecorder:
                 if size == 0:
                     raise OSError("ETW flush produced an empty trace")
                 p = buf.properties
-                report.update(status="saved", error=None, file=os.path.basename(path),
+                report.update(status="saved_with_warnings" if rundown_error else "saved",
+                              error=rundown_error, file=os.path.basename(path),
                               size_bytes=size, snapshot_begin_perf_counter_s=began,
+                              flush_begin_perf_counter_s=flush_began,
                               snapshot_end_perf_counter_s=finished,
                               snapshot_delay_ms=round((began - event_time) * 1000, 1),
                               events_lost=p.EventsLost, log_buffers_lost=p.LogBuffersLost,
                               buffers_written=p.BuffersWritten,
                               buffer_bytes=p.BufferSize * p.NumberOfBuffers * 1024)
-                self.status, self.error = "recording", None
+                self.status, self.error = "recording", rundown_error
             except (OSError, pywintypes.error) as error:
                 self._failed("snapshot", error)
                 report.update(status=self.status, error=self.error)
             return report
+
+    def _stop_owned_session(self):
+        if not self.handle.value:
+            return
+        buf = properties()
+        with profiling_privilege():
+            code = _advapi.ControlTraceW(
+                self.handle, None, ctypes.byref(buf.properties), 1)
+            if code != 4201:  # Session already gone.
+                check(code)
+        self.handle.value = 0
+        atexit.unregister(self.stop)
 
     def stop(self):
         with self.lock:
             if not self.handle.value:
                 return
             try:
-                buf = properties()
-                with profiling_privilege():
-                    code = _advapi.ControlTraceW(
-                        self.handle, None, ctypes.byref(buf.properties), 1)
-                    if code != 4201:  # Session already gone.
-                        check(code)
-                self.handle.value = 0
-                atexit.unregister(self.stop)
+                self._stop_owned_session()
                 if self.error is None:
                     self.status = "stopped"
             except (OSError, pywintypes.error) as error:

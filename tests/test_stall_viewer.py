@@ -35,6 +35,28 @@ class ViewerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "etw must be an object"):
             self.read()
 
+    def test_wait_stack_configuration_and_rundown_warning_are_visible(self):
+        self.data["etw"] = {
+            "status": "saved_with_warnings", "profile": "wait-stacks-v2", "file": "stall.etl",
+            "error": "ETW rundown failed: Access <denied>", "stack_walks_enabled": True,
+            "stack_walk_events": ["Thread/CSwitch", "Dispatcher/ReadyThread"],
+            "filename_mappings": True, "rundown_status": "failed",
+            "rundown_error": "Access <denied>", "rundown_duration_ms": 12.5,
+        }
+        report = viewer.render(self.read(), self.path.name)
+        self.assertIn("wait-stacks-v2", report)
+        self.assertIn("Dispatcher/ReadyThread", report)
+        self.assertIn("12.5 ms", report)
+        self.assertIn("Access &lt;denied&gt;", report)
+        self.assertIn("switch-out stacks", report)
+        result = subprocess.run(
+            [sys.executable, str(Path(viewer.__file__)), str(self.path), "--summary"],
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("wait-stacks-v2", result.stdout)
+        self.assertIn("rundown: failed", result.stdout)
+        self.assertIn("ETW error:", result.stdout)
+
     def test_triage_uses_covering_interval_not_highest_nearby_value(self):
         self.data["performance"] = {"status": "available", "samples": [
             {"offset_from_stall_ms": -20, "interval_ms": 1000, "system": {"cpu_percent": 100}},

@@ -17,7 +17,7 @@ starting a session. Stall recording can be switched on or off while monitoring.
 | Heatmap | Movement density across monitors, not a screenshot | `heatmaps\` |
 | Summary | Session time, activity counts, pointing-device details and pointer settings | `logs\` |
 | Suspected stalls | UTC time, input timing, and system/process resource samples near the incident | `stalls\` |
-| Light ETW (separate opt-in) | System-wide scheduling, DPC/ISR, disk I/O, hard faults and process/image metadata | Companion `.etl` in `stalls\` |
+| ETW wait stacks (separate opt-in) | System-wide scheduling/wakeup stacks, DPC/ISR, disk I/O with filenames, hard faults and identity rundown | Companion `.etl` in `stalls\` |
 
 Each export is off by default. Exports stay on disk until you delete them.
 The app no longer tries the EXE folder or current directory if saving fails.
@@ -131,11 +131,12 @@ Original UTC event timestamps and filenames are never rewritten.
 Windows build, Python version/architecture, logical processor count and settings
 at recording start (exports, display mode, skin, opacity and click-through).
 It does not retain source paths, usernames, window contents or command lines.
-Detailed stacks and verbose input/GPU tracing remain external WPR/WPA investigations.
+ETW wait stacks supplement these measurements when separately enabled. Python-level
+stacks and verbose input/GPU tracing still require targeted follow-up investigations.
 
-### Optional light ETW flight recorder
+### Optional ETW wait-stack flight recorder
 
-Select **Light ETW with stalls (admin; system-wide)** **before** enabling stall
+Select **ETW wait stacks with stalls (admin; system-wide)** **before** enabling stall
 recording, then enable **Save stalls + process usage (.json)** and start monitoring.
 The ETW selection is locked until stall recording stops. It is off by default,
 does not auto-elevate, and does nothing without stall recording. When needed, launch
@@ -143,26 +144,38 @@ the app explicitly as administrator; the usual `run_as_user.ps1` launcher delibe
 runs it unelevated. Failure to acquire ETW permissions or an available system-logger
 slot is shown in the panel and in each incident's `etw` object; JSON sampling continues.
 
-The `light-scheduling-v1` profile uses a **64 MiB circular memory ring** (1024 ×
+The `wait-stacks-v2` profile uses a **64 MiB circular memory ring** (1024 ×
 64 KiB buffers, subject to Windows' buffer adjustments), with no continuous disk
-logging, polling consumer, sampled CPU profiling or stack walks:
+logging, polling consumer or sampled CPU profiling:
 
 - Process/thread lifetime and image loads provide PID/TID/module identity.
 - Context switches and ready-thread events distinguish running, waiting and
   runnable-but-not-scheduled monitor threads in WPA's **CPU Usage (Precise)** view.
+  Stack walks on **CSwitch (36)** and **ReadyThread (50)** identify the native
+  switch-out/wait call and the waking path. They are system-wide, not PID-filtered.
 - DPC and ISR events expose interrupt/driver execution that one-second averages miss.
-- Disk I/O initiation/completion and hard faults help correlate storage/paging waits.
+- Disk I/O initiation/completion, disk filename mappings and hard faults help
+  correlate storage/paging waits and identify the affected file.
+- Immediately before each snapshot, a session-scoped system-provider capture-state
+  request refreshes process/thread/image/file rundown, including existing processes
+  and modules whose startup events have aged out of the ring. This also supplies
+  module addresses needed for stack symbolication.
 
-This choice targets the historical captures' diagnostic gaps: both large monitor
-queue delays and input/motion interruptions with little queue delay are possible,
-without sustained whole-machine CPU saturation. These signals do **not** establish
-a particular driver, device or process as the cause. Verbose HID/USB/Bluetooth,
-Win32k, GPU, registry, networking and file-name I/O events are not enabled. If the
-light trace shows no scheduling/interrupt/storage explanation, reproduce with a
+This supersedes `light-scheduling-v1`: a captured 1.422-second delivery stall had
+long waits rather than long runnable delays, but no stacks to identify the wait,
+and an unidentifiable slow disk read. **Stack walks add overhead and shorten the
+history retained in the same 64 MiB ring.** Rundown also consumes ring space and
+adds snapshot latency. Use this opt-in profile when investigating a repro, rather
+than assuming it has the same cost as the older stack-free profile.
+
+These signals do **not** establish a particular driver, device or process as the
+cause on their own. Verbose HID/USB/Bluetooth, Win32k, GPU, registry, networking,
+syscall tracing and full file-operation tracing remain disabled. If the
+trace shows no scheduling/interrupt/storage explanation, reproduce with a
 targeted WPR device/input or GPU profile rather than enabling everything continuously.
 
-When a grouped incident is detected, a dedicated worker immediately flushes the
-ring to a companion `stall_<UTC>.etl`, without stopping the ring or waiting for the
+When a grouped incident is detected, a dedicated worker requests rundown and flushes
+the ring to a companion `stall_<UTC>.etl`, without stopping the ring or waiting for the
 JSON post-window. This favors preserving the lead-up to the stall over ETW
 post-history; JSON sampling still collects its usual post-window. Overlapping incidents can
 therefore include overlapping events. Stop/uncheck finishes queued captures before
@@ -172,6 +185,7 @@ too; many captures can consume several GiB and remain until manually deleted.
 
 **ETL contains more information than JSON:** system-wide process/image events can
 include executable paths, command lines, security identifiers and system configuration.
+The new profile additionally retains disk filenames and native stack addresses.
 It is not restricted to the monitor's process. Review traces before sharing them.
 There is no keyboard, screenshot or network-payload provider in this profile.
 
@@ -192,13 +206,21 @@ fresh pre-flush UTC/QPC anchor and monitor PID/native thread IDs to correlate th
 ETL header end times can disagree with retained event timestamps; use raw event QPC
 rather than the header's wall-clock bounds when clocks disagree. The
 offline HTML report and `--summary` show the companion filename and ETW status.
-JSON metadata includes the profile, allocated buffer size, flush timing/delay,
-file size and session-total event/buffer loss counters. The ETL is not trimmed to
+JSON metadata includes the profile, configured stack events, rundown status/error
+and duration, allocated buffer size, snapshot/flush timing, file size and
+session-total event/buffer loss counters. A stack-configuration failure releases
+the owned session and is reported as a start failure, rather than silently saving
+a stack-free trace. A rundown failure still saves the ring with
+`status=saved_with_warnings` and an explicit error. The ETL is not trimmed to
 the JSON's 30-second-before/5-second-after window or a coverage boundary.
 Retention depends on event volume: a busy machine or a delayed export can overwrite
-the trigger, and initial process/module rundown can also age out. Zero lost-event
-counters do not prove complete history. No fixed duration or stack-level root cause
-is promised; use WPR when richer/longer evidence is needed.
+the trigger. Rundown improves identity coverage but cannot recover an already-exited
+process or closed file whose events have aged out. Zero lost-event counters do not
+prove complete history. Stack capture can be incomplete because of OS/unwinding
+restrictions, and native symbols are needed to resolve addresses; Python frames
+are not reconstructed by native ETW stacks. No registry/boot settings are changed.
+No fixed duration or root cause is promised; use WPR or Python stack instrumentation
+when richer/longer evidence is needed.
 
 The recorder owns only **`MouseMonitorPro.StallTrace`** and never stops/reconfigures
 WPR or a pre-existing session. A second instance reports a conflict. After a forced
@@ -210,7 +232,9 @@ If the owning app is no longer running, an administrator can inspect it with
 The implementation uses the Windows
 [buffering-mode system logger](https://learn.microsoft.com/en-us/windows/win32/etw/logging-mode-constants)
 and [ControlTrace flush](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-controltracew)
-APIs; no additional package or WPR installation is required to record.
+APIs, with [TraceSetInformation](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-tracesetinformation)
+for stack events and a [TRACEHANDLE-filtered capture-state request](https://learn.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor)
+for rundown. No additional package or WPR installation is required to record.
 
 ### View and triage a recording
 

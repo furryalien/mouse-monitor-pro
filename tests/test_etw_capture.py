@@ -104,6 +104,8 @@ class EtwTests(unittest.TestCase):
             etw, "profiling_privilege", side_effect=lambda: nullcontext()))
         self.start_api = self.enterContext(patch.object(etw._advapi, "StartTraceW"))
         self.control_api = self.enterContext(patch.object(etw._advapi, "ControlTraceW", return_value=0))
+        self.stack_api = self.enterContext(patch.object(etw._advapi, "TraceSetInformation", return_value=0))
+        self.rundown_api = self.enterContext(patch.object(etw._advapi, "EnableTraceEx2", return_value=0))
         self.recorder = etw.LightEtwRecorder()
         self.addCleanup(self.recorder.stop)
 
@@ -115,6 +117,7 @@ class EtwTests(unittest.TestCase):
 
         self.start_api.side_effect = start
 
+<<<<<<< Updated upstream
     def test_native_creation_filetime_keeps_sub_millisecond_precision(self):
         created = 134415095258568377
         def times(handle, birth, exit_time, kernel, user):
@@ -123,6 +126,95 @@ class EtwTests(unittest.TestCase):
             return 1
         with patch.object(etw._kernel, "GetProcessTimes", side_effect=times):
             self.assertEqual(etw.process_creation_time(99), created)
+=======
+    def test_stack_configuration_and_session_scoped_rundown_precede_flush(self):
+        operations = []
+
+        def stacks(handle, info_class, data, size):
+            self.assertEqual(handle.value, 123)
+            self.assertEqual(info_class, 3)
+            self.assertEqual(size, 2 * ctypes.sizeof(etw.ClassicEventId))
+            events = ctypes.cast(data, ctypes.POINTER(etw.ClassicEventId))
+            self.assertEqual([events[i].Type for i in range(2)], [36, 50])
+            self.assertEqual(bytes(events[0].EventGuid), bytes(etw.THREAD_GUID))
+            operations.append("stacks")
+            return 0
+
+        def rundown(handle, provider, control, level, keywords, all_keywords, timeout, params):
+            self.assertEqual(bytes(provider._obj), bytes(etw.SYSTEM_TRACE_GUID))
+            self.assertEqual((control, keywords), (2, 2))
+            p = params._obj
+            self.assertEqual((p.Version, p.FilterDescCount), (2, 1))
+            descriptor = p.EnableFilterDesc.contents
+            self.assertEqual(descriptor.Type, 0x80000002)
+            self.assertEqual(ctypes.c_ulonglong.from_address(descriptor.Ptr).value, handle.value)
+            operations.append("rundown")
+            return 0
+
+        self.stack_api.side_effect = stacks
+        self.rundown_api.side_effect = rundown
+        self.recorder.start()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "incident.etl"
+
+            def flush(handle, name, props, operation):
+                if operation == 3:
+                    operations.append("flush")
+                    path.write_bytes(b"trace")
+                return 0
+
+            self.control_api.side_effect = flush
+            report = self.recorder.snapshot(str(path), 10)
+        self.assertEqual(operations, ["stacks", "rundown", "flush"])
+        self.assertTrue(report["stack_walks_enabled"])
+        self.assertEqual(report["rundown_status"], "requested")
+
+    def test_stack_configuration_failure_releases_only_owned_session(self):
+        self.stack_api.return_value = 87
+        with self.assertLogs(level="ERROR"):
+            self.recorder.start()
+        self.assertEqual(self.recorder.status, "start_failed")
+        self.assertEqual(self.recorder.handle.value, 0)
+        self.assertFalse(self.recorder.report()["stack_walks_enabled"])
+        self.assertEqual(self.control_api.call_args.args[-1], 1)
+        self.recorder.snapshot("not-created.etl", 1)
+        self.rundown_api.assert_not_called()
+
+    def test_rundown_failure_still_saves_trace_with_explicit_warning(self):
+        self.recorder.start()
+        self.rundown_api.return_value = 5
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "incident.etl"
+
+            def flush(handle, name, props, operation):
+                if operation == 3:
+                    path.write_bytes(b"trace")
+                return 0
+
+            self.control_api.side_effect = flush
+            with self.assertLogs(level="ERROR"):
+                report = self.recorder.snapshot(str(path), 10)
+        self.assertEqual(report["status"], "saved_with_warnings")
+        self.assertEqual(report["rundown_status"], "failed")
+        self.assertTrue(report["rundown_error"])
+        self.assertTrue(report["error"])
+        self.assertEqual(report["file"], "incident.etl")
+        self.assertEqual(self.recorder.handle.value, 123)
+
+    def test_failed_configuration_cleanup_keeps_ownership_for_stop_retry(self):
+        self.stack_api.return_value = 87
+        self.control_api.return_value = 5
+        with self.assertLogs(level="ERROR"):
+            self.recorder.start()
+        self.assertEqual(self.recorder.status, "start_failed")
+        self.assertIn("cleanup failed", self.recorder.error)
+        self.assertEqual(self.recorder.handle.value, 123)
+        self.assertEqual(self.recorder.snapshot("not-created.etl", 1)["status"], "start_failed")
+        self.rundown_api.assert_not_called()
+        self.control_api.return_value = 0
+        self.recorder.stop()
+        self.assertEqual(self.recorder.handle.value, 0)
+>>>>>>> Stashed changes
 
     def test_ring_snapshots_keep_session_and_report_loss_and_timing(self):
         self.recorder.start()
@@ -196,19 +288,29 @@ class EtwTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("MMP_TEST_ETW") == "1", "Opt-in native system ETW test")
 class NativeEtwTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(etw, "SESSION_NAME", f"MouseMonitorPro.Tests.{os.getpid()}"))
+
     def test_repeated_memory_snapshots_are_readable_and_stop_preserves_files(self):
         recorder = etw.LightEtwRecorder()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            identity_file = root / "identity.dat"
+            identity_file.write_bytes(b"identity" * 8192)
             try:
                 recorder.start()
                 self.assertEqual(recorder.status, "recording", recorder.error)
-                self.assertFalse(list(root.iterdir()))
+                self.assertEqual(list(root.iterdir()), [identity_file])
+                with identity_file.open("r+b", buffering=0) as stream:
+                    stream.write(b"disk filename attribution")
+                    os.fsync(stream.fileno())
                 at = time.perf_counter()
                 time.sleep(.2)
                 first = root / "first.etl"
                 report = recorder.snapshot(str(first), at)
                 self.assertEqual(report["status"], "saved", report)
+                self.assertEqual(report["rundown_status"], "requested", report)
+                self.assertTrue(report["stack_walks_enabled"], report)
                 original = first.read_bytes()
                 time.sleep(.2)
                 second = root / "second.etl"
@@ -237,6 +339,23 @@ class NativeEtwTests(unittest.TestCase):
                             (row[0].lower() == "{3d6fa8d1-fe05-11d0-9dda-00c04fd7ba7c}"
                              or row[0] == "Thread") and row[6] == "36"}
                 self.assertTrue(switches, "Native ETL did not contain context-switch events")
+                def has_event(guid, friendly, opcodes):
+                    return any(len(row) > 6 and row[0].lower() in (guid, friendly.lower()) and
+                               row[6] in opcodes for row in records)
+
+                self.assertTrue(has_event(
+                    "{def2fe46-7bd6-4b80-bd94-f57fe20d0ce3}", "StackWalk", {"32"}),
+                    "Native ETL did not contain stack walks")
+                for guid, friendly in (
+                    ("{3d6fa8d0-fe05-11d0-9dda-00c04fd7ba7c}", "Process"),
+                    ("{3d6fa8d1-fe05-11d0-9dda-00c04fd7ba7c}", "Thread"),
+                    ("{2cb15d1d-5fc1-11d2-abe1-00a0c911f518}", "Image"),
+                ):
+                    self.assertTrue(has_event(guid, friendly, {"4"}),
+                                    f"Native ETL did not contain {friendly} rundown")
+                self.assertTrue(has_event(
+                    "{90cbdc39-4a3e-11d1-84f4-0000f80464e3}", "FileIo", {"0", "32", "36"}),
+                    "Native ETL did not contain disk filename mappings")
                 traces.append(switches)
             self.assertTrue(traces[0] & traces[1], "Second snapshot lost the preceding ring history")
 

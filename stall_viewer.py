@@ -362,18 +362,33 @@ def diagnostics_section(d):
             ["Status / error", text(trace.get("status", "unknown")) + " / " + text(trace.get("error") or "none")],
             ["Companion ETL (same folder)", text(trace.get("file", "not saved"))],
             ["Profile / clock", text(trace.get("profile", "n/a")) + " / " + text(trace.get("clock", "n/a"))],
+            ["Wait stacks enabled / events", text(trace.get("stack_walks_enabled", "not recorded")) +
+                " / " + text(trace.get("stack_walk_events", "not recorded"))],
+            ["Identity rundown status / duration / error", text(trace.get("rundown_status", "not recorded")) +
+                " / " + fmt(trace.get("rundown_duration_ms"), " ms") + " / " +
+                text(trace.get("rundown_error") or "none")],
+            ["Disk filename mappings enabled", text(trace.get("filename_mappings", "not recorded"))],
             ["Buffer memory / saved size", fmt(trace.get("buffer_bytes"), " MiB", MIB) + " / " +
                 fmt(trace.get("size_bytes"), " MiB", MIB)],
             ["Snapshot delay from trigger", fmt(trace.get("snapshot_delay_ms"), " ms")],
             ["Events / log buffers lost (session totals)", fmt(trace.get("events_lost"), digits=0) + " / " +
                 fmt(trace.get("log_buffers_lost"), digits=0)],
         ]))
+<<<<<<< Updated upstream
         clock_label = ("fresh pre-flush UTC/QPC anchor" if anchor.get("source") == "etw_preflush"
                        else "UTC/QPC anchor (see recorded source)")
         blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Align raw QPC "
                       f"timestamps with trigger ticks and the {clock_label} where available; "
                       "ETL header end times can disagree with retained event timestamps. Use monitor PID/thread IDs. Inspect CPU Usage "
                       "(Precise), DPC/ISR, disk I/O and hard faults. No sampled stacks are collected. "
+=======
+        blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Correlate its UTC "
+                      "timeline with the JSON trigger and monitor PID/thread IDs. Inspect CPU Usage "
+                      "(Precise), DPC/ISR, disk I/O and hard faults. When wait stacks are enabled, "
+                      "inspect switch-out stacks for the blocking call and ready-thread stacks for "
+                      "the waking path; native symbols may be needed. No sampled CPU profiling is enabled. "
+                      "Older light-scheduling-v1 captures have no wait stacks or per-snapshot rundown. "
+>>>>>>> Stashed changes
                       "The ring overwrites old events: zero reported loss does not guarantee the "
                       "trigger survived, a complete pre/post window, or complete process/image identity. "
                       "Stop/coverage boundaries do not trim the ETL.</p>")
@@ -563,7 +578,12 @@ def main():
                 print("ETW:", text(trace.get("status", "unknown")),
                       text(trace.get("file") or trace.get("error") or "no trace saved"),
                       "| snapshot delay:", fmt(trace.get("snapshot_delay_ms"), " ms"),
+                      "| profile:", text(trace.get("profile", "unknown")),
+                      "| wait stacks:", text(trace.get("stack_walks_enabled", "not recorded")),
+                      "| rundown:", text(trace.get("rundown_status", "not recorded")),
                       "| lost events:", fmt(trace.get("events_lost"), digits=0))
+                if trace.get("error"):
+                    print("ETW error:", text(trace["error"]))
             print("\nInvestigation ideas (heuristic leads, not confirmed root causes):")
             for idea, evidence, steps in investigation(d):
                 print(f"\n{idea}\n  Evidence and limits: {evidence}\n  Next steps: {steps}")
