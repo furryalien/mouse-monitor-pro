@@ -74,10 +74,34 @@ def load(path):
         if not isinstance(data.get(key, {}), dict):
             raise ValueError(f"{key} must be an object")
     trace = data.get("etw", {})
-    for key in ("quality", "identity_trace"):
+    for key in ("quality", "identity_trace", "post_trace"):
         if not isinstance(trace.get(key, {}), dict):
             raise ValueError(f"{key} must be an object")
-    rows(trace.get("quality", {}), "per_cpu")
+    for label, item in (("primary", trace), ("identity_trace", trace.get("identity_trace", {})),
+                        ("post_trace", trace.get("post_trace", {}))):
+        quality = item.get("quality", {})
+        if not isinstance(quality, dict):
+            raise ValueError(f"{label} quality must be an object")
+        rows(quality, "per_cpu")
+        scheduling = quality.get("scheduling", {})
+        if not isinstance(scheduling, dict) or not isinstance(scheduling.get("continuity", {}), dict):
+            raise ValueError("scheduling and continuity must be objects")
+        rows(scheduling, "ready_stack_context_candidates")
+        for thread in rows(scheduling, "monitored_threads"):
+            for event in rows(thread, "events"):
+                for stack in rows(event, "correlated_stacks"):
+                    if not isinstance(stack.get("addresses", []), list):
+                        raise ValueError("stack addresses must be a list")
+    assessment = data.get("capture_assessment", {})
+    if not isinstance(assessment, dict):
+        raise ValueError("capture_assessment must be an object")
+    for key in ("gaps", "next_steps", "incident_trace_candidates"):
+        if not isinstance(assessment.get(key, []), list) or any(
+                not isinstance(item, str) for item in assessment.get(key, [])):
+            raise ValueError(f"capture_assessment {key} must contain strings")
+    for sample in rows(trace, "python_stacks"):
+        for thread in rows(sample, "threads"):
+            rows(thread, "frames")
     raw_input = data.get("raw_input", {})
     rows(raw_input, "devices")
     rows(raw_input, "errors")
@@ -94,11 +118,14 @@ def load(path):
         devices = row.get("devices", {})
         if not isinstance(devices, dict) or any(not isinstance(value, dict) for value in devices.values()):
             raise ValueError("Raw Input bin devices must contain objects")
-    identities = data.get("etw", {}).get("identities", {})
-    if not isinstance(identities, dict):
-        raise ValueError("identities must be an object")
-    for process in rows(identities, "processes"):
-        rows(process, "threads")
+    for key in ("identities", "recovery_identities"):
+        identities = trace.get(key, {})
+        if not isinstance(identities, dict):
+            raise ValueError(f"{key} must be an object")
+        for process in rows(identities, "processes"):
+            for item in [process, *rows(process, "threads")]:
+                if not isinstance(item.get("scheduling", {}), dict):
+                    raise ValueError("scheduling must be an object")
     if not isinstance(data.get("clock", {}).get("capture_anchor", {}), dict):
         raise ValueError("capture_anchor must be an object")
     monitor = data.get("monitor", {})
@@ -394,7 +421,8 @@ def raw_input_section(raw):
 
 def diagnostics_section(d):
     context, monitor, clock = (d.get(key, {}) for key in ("session_context", "monitor", "clock"))
-    if not any((context, monitor, clock, d.get("event_timings"), d.get("etw"), d.get("raw_input"))):
+    if not any((context, monitor, clock, d.get("event_timings"), d.get("etw"),
+                d.get("raw_input"), d.get("capture_assessment"))):
         return "<p>No extended capture or monitor diagnostics were recorded.</p>"
     settings = context.get("settings", {})
     blocks = [table(["Session detail", "Recorded value"], [
@@ -412,6 +440,15 @@ def diagnostics_section(d):
             fmt(clock.get("perf_counter_anchor_s"), digits=6)],
         ["Clock anchor uncertainty", fmt(clock.get("anchor_uncertainty_ms"), " ms", digits=4)],
     ])]
+    assessment = d.get("capture_assessment", {})
+    if assessment:
+        blocks.append("<h3>Capture evidence assessment</h3><p>" +
+            escape(text(assessment.get("status", "unknown"))) + "; incident trace candidates: " +
+            escape(", ".join(assessment.get("incident_trace_candidates", [])) or "none established") +
+            "; monitor summary assessed: " + escape(text(assessment.get("assessed_trace", "not recorded"))) +
+            ". " + escape(text(assessment.get("limitation", ""))) + "</p>" +
+            table(["Evidence gaps"], [[item] for item in assessment.get("gaps", [])]) +
+            table(["Follow-up analysis / capture"], [[item] for item in assessment.get("next_steps", [])]))
     blocks.append(raw_input_section(d.get("raw_input", {})))
     anchor = clock.get("capture_anchor", {})
     if anchor:
@@ -434,6 +471,11 @@ def diagnostics_section(d):
             ["Status / error", text(trace.get("status", "unknown")) + " / " + text(trace.get("error") or "none")],
             ["Companion ETL (same folder)", text(trace.get("file", "not saved"))],
             ["Separate identity ETL (same folder)", text(trace.get("identity_trace", {}).get("file", "not recorded"))],
+            ["Separate post-window ETL (same folder)", text(trace.get("post_trace", {}).get("file", "not recorded"))],
+            ["Post-window capture / coverage", text(trace.get("post_trace", {}).get("status", "not recorded")) +
+                " / " + text(trace.get("post_trace", {}).get("quality", {}).get("incident_bounds", "unknown"))],
+            ["Retention / bundles rotated", text(trace.get("retention_mode", "not recorded")) +
+                " / " + fmt(trace.get("rotated_bundles"), digits=0)],
             ["Profile / clock", text(trace.get("profile", "n/a")) + " / " + text(trace.get("clock", "n/a"))],
             ["Wait stacks enabled / events", text(trace.get("stack_walks_enabled", "not recorded")) +
                 " / " + text(trace.get("stack_walk_events", "not recorded"))],
@@ -447,15 +489,22 @@ def diagnostics_section(d):
             ["Events / log buffers lost (session totals)", fmt(trace.get("events_lost"), digits=0) + " / " +
                 fmt(trace.get("log_buffers_lost"), digits=0)],
         ]))
-        quality = trace.get("quality", {})
-        if quality:
-            blocks.append("<h3>Retained scheduling history</h3>" + table(["Quality detail", "Recorded value"], [
+        for label, item in (("primary", trace), ("identity", trace.get("identity_trace", {})),
+                            ("post", trace.get("post_trace", {}))):
+            quality = item.get("quality", {})
+            if not quality:
+                continue
+            blocks.append(f"<h3>Retained scheduling history ({label})</h3>" + table(["Quality detail", "Recorded value"], [
                 ["Scan / error", text(quality.get("status", "unknown")) + " / " + text(quality.get("error") or "none")],
                 ["Incident interval bounds", text(quality.get("incident_bounds", "unknown"))],
+                ["CPUs with full requested 30-second pre-window bounds",
+                 fmt(quality.get("cpus_with_full_pre_window_bounds"), digits=0)],
                 ["CPUs with incident bounds / header CPUs", fmt(quality.get("cpus_with_incident_bounds"), digits=0) +
                  " / " + fmt(quality.get("processor_count"), digits=0)],
                 ["Required start / end offsets", fmt(quality.get("required_start_offset_ms"), " ms") +
                  " / " + fmt(quality.get("required_end_offset_ms"), " ms")],
+                ["ETL events / buffers lost", fmt(quality.get("events_lost"), digits=0) +
+                 " / " + fmt(quality.get("buffers_lost"), digits=0)],
                 ["Offline scan overhead", fmt(quality.get("scan_duration_ms"), " ms")]]))
             blocks.append("<p>" + escape(text(quality.get("limitation", ""))) + "</p>")
             blocks.append("<details><summary>Per-CPU retained event bounds</summary>" +
@@ -463,28 +512,62 @@ def diagnostics_section(d):
                     [fmt(r.get("cpu"), digits=0), fmt(r.get("first_switch_offset_ms")),
                      fmt(r.get("last_switch_offset_ms")), fmt(r.get("switch_events"), digits=0),
                      text(r.get("bounds_cover_incident"))] for r in quality.get("per_cpu", [])]) + "</details>")
+            scheduling = quality.get("scheduling", {})
+            if scheduling:
+                blocks.append("<details><summary>Monitor scheduler / wake-stack evidence</summary>" +
+                    table(["Continuity / schema / limits", "Recorded value"], [
+                        ["Continuity", json.dumps(scheduling.get("continuity", {}), sort_keys=True)],
+                        ["Schemas (opcode:version:bytes)", json.dumps(scheduling.get("event_schemas", {}), sort_keys=True)],
+                        ["Omitted schema events / ambiguous timestamp+CPU keys",
+                         text(scheduling.get("schema_events_omitted", 0)) + " / " +
+                         text(scheduling.get("ambiguous_timestamp_cpu_keys", 0))],
+                        ["Malformed or unknown-width stack records",
+                         text(scheduling.get("malformed_or_unknown_width_stacks", 0))],
+                        ["Stack index / output truncated", text(scheduling.get("stack_index_truncated")) +
+                         " / " + text(scheduling.get("output_truncated"))],
+                        ["Ready stack-context candidates (not resource owners)",
+                         json.dumps(scheduling.get("ready_stack_context_candidates", []))]]) +
+                    "<p>" + escape(text(scheduling.get("limitation", ""))) + "</p>" +
+                    table(["Monitor TID", "Observed / retained", "Truncated", "Raw scheduler events / correlated stacks"], [
+                        [fmt(thread.get("tid"), digits=0),
+                         fmt(thread.get("observed_events"), digits=0) + " / " + str(len(thread.get("events", []))),
+                         text(thread.get("events_truncated")), json.dumps(thread.get("events", []), sort_keys=True)]
+                        for thread in scheduling.get("monitored_threads", [])]) + "</details>")
+        for sample in trace.get("python_stacks", []):
+            blocks.append("<details><summary>Post-detection Python stacks</summary><p>" +
+                escape(text(sample.get("limitation", ""))) + "</p>" +
+                table(["Native TID", "File", "Function", "Line"], [
+                    [fmt(thread.get("native_thread_id"), digits=0), text(frame.get("file")),
+                     text(frame.get("function")), fmt(frame.get("line"), digits=0)]
+                    for thread in sample.get("threads", []) for frame in thread.get("frames", [])]) + "</details>")
         clock_label = ("fresh pre-flush UTC/QPC anchor" if anchor.get("source") == "etw_preflush"
                        else "UTC/QPC anchor (see recorded source)")
         blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Align raw QPC "
                       f"timestamps with trigger ticks and the {clock_label} where available; "
                       "ETL header end times can disagree with retained event timestamps. Use monitor PID/thread IDs. Inspect CPU Usage "
                       "(Precise), DPC/ISR, disk I/O and hard faults. When wait stacks are enabled, "
-                      "inspect switch-out stacks for the blocking call and ready-thread stacks for "
-                      "the waking path; native symbols may be needed. No sampled CPU profiling is enabled. "
+                      "inspect CSwitch stacks as resumed continuations, not outgoing blocking calls; "
+                      "ready-thread stacks show waking context, not proven resource ownership. "
+                      "Matching native symbols may be needed. No sampled CPU profiling is enabled. "
                       "Older light-scheduling-v1 captures have no wait stacks or per-snapshot rundown. "
                       "The ring overwrites old events: zero reported loss does not guarantee the "
                       "trigger survived, a complete pre/post window, or complete process/image identity. "
                       "In wait-stacks-v3 the primary flush precedes rundown; the separate identity ETL "
-                      "can help module resolution but is later evidence, not recovered incident history. "
+                      "can retain incident events as well as later rundown; check its own bounds and "
+                      "lifetimes rather than assuming it recovers missing primary history. "
                       "Stop/coverage boundaries do not trim the ETL.</p>")
-        identities = trace.get("identities", {})
-        if identities:
-            blocks.append(f"<h3>Post-flush process and thread identities</h3><p>Status: "
+        for identity_key, title in (("identities", "Post-flush process and thread identities"),
+                                    ("recovery_identities", "Late recovery-context identity snapshot")):
+            identities = trace.get(identity_key, {})
+            if not identities:
+                continue
+            blocks.append(f"<h3>{title}</h3><p>Status: "
                 f"{escape(text(identities.get('status', 'unknown')))}; capture wall time "
                 f"{fmt(identities.get('capture_wall_ms'), ' ms')}. Observed after the ETW flush, not "
                 "historical rundown: match exact creation times before attributing a reused PID/TID. "
                 "Parent links marked reused or unverified must not establish ownership. "
-                "Thread selection uses lifetime CPU, not CPU during the stall.</p>")
+                "Preferred monitor/recovery TIDs precede lifetime CPU ranking; neither proves CPU "
+                "use during the stall. " + escape(text(identities.get("selection", ""))) + "</p>")
             blocks.append(table(["PID", "Name", "Creation FILETIME (100 ns UTC)", "Parent PID", "Parent validation",
                                  "Status", "Threads shown / observed", "Truncated"], [[
                 fmt(p.get("pid"), digits=0), text(p.get("name", "unknown")),
@@ -501,6 +584,17 @@ def diagnostics_section(d):
                 blocks.append("<details><summary>Thread lifetime evidence</summary>" +
                     table(["PID", "TID", "Creation FILETIME (100 ns UTC)", "Lifetime CPU (ms)", "Status"],
                           thread_rows) + "</details>")
+            policies = [[kind, fmt(p.get("pid"), digits=0), fmt(item.get("tid"), digits=0),
+                         json.dumps(item["scheduling"], sort_keys=True)]
+                        for p in identities.get("processes", [])
+                        for kind, item in [("process", p), *(("thread", t) for t in p.get("threads", []))]
+                        if item.get("scheduling")]
+            if policies:
+                blocks.append("<details><summary>Post-flush scheduling policy</summary><p>"
+                    "Requested CPU sets and power-throttling masks are post-flush observations, not "
+                    "historical policy, effective QoS or CPU placement. Native failures remain explicit.</p>" +
+                    table(["Kind", "PID", "TID", "Policy / native errors"],
+                                                   policies) + "</details>")
             if identities.get("size_truncated"):
                 blocks.append("<p>Identity evidence exceeded its byte budget; thread lists were truncated.</p>")
     events = d.get("event_timings", [])

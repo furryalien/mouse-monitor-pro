@@ -49,7 +49,7 @@ class PrivacyTests(unittest.TestCase):
         raw.for_incident.side_effect = raw_evidence.for_incident
         raw.report.side_effect = raw_evidence.report
         stack.enter_context(patch.object(app, "capture_identities",
-            side_effect=lambda ids: {"status": "available", "processes": [], "selected_pids": list(ids)}))
+            side_effect=lambda ids, **kwargs: {"status": "available", "processes": [], "selected_pids": list(ids)}))
         tracker = stack.enter_context(patch.object(app, "FloatingTracker")).return_value
         tracker.dv_samples = []
         tracker.fault_counts = tracker.suspect_counts = {}
@@ -271,6 +271,7 @@ class PrivacyTests(unittest.TestCase):
                 patch.object(app, "foreground_input_notice", return_value=None), \
                 patch.object(app.win32api, "GetTickCount", return_value=200):
             etw = recorder.return_value
+            etw.snapshot_post.return_value = {"status": "saved"}
             etw.error = None
             etw.handle.value = 123
             sampler.return_value.for_incident.return_value = {"status": "warming_up", "samples": []}
@@ -308,6 +309,7 @@ class PrivacyTests(unittest.TestCase):
                 patch.object(app, "foreground_input_notice", return_value=None), \
                 patch.object(app.win32api, "GetTickCount", return_value=200):
             etw = recorder.return_value
+            etw.snapshot_post.return_value = {"status": "saved"}
             etw.error = "Access denied"
             etw.handle.value = 0
             etw.snapshot.return_value = {"status": "start_failed", "error": etw.error}
@@ -342,6 +344,7 @@ class PrivacyTests(unittest.TestCase):
                 patch.object(app, "foreground_input_notice", return_value=None), \
                 patch.object(app.win32api, "GetTickCount", return_value=200):
             etw = recorder.return_value
+            etw.snapshot_post.return_value = {"status": "saved"}
             etw.error = None
             etw.handle.value = 123
             etw.snapshot.return_value = {"status": "snapshot_failed", "error": "test"}
@@ -378,6 +381,7 @@ class PrivacyTests(unittest.TestCase):
                 patch.object(app, "foreground_input_notice", return_value=None), \
                 patch.object(app.win32api, "GetTickCount", return_value=200):
             etw = recorder.return_value
+            etw.snapshot_post.return_value = {"status": "saved"}
             etw.error = None
             etw.handle.value = 123
             sampler.return_value.for_incident.return_value = {"status": "warming_up", "samples": []}
@@ -633,6 +637,80 @@ class PerformanceTests(unittest.TestCase):
 
 
 class StallDetectionTests(unittest.TestCase):
+    def test_assessment_accepts_identity_bounds_without_unioning_partial_traces(self):
+        complete = {"status": "scanned", "incident_bounds": "all_cpu_bounds_cover",
+            "events_lost": 0, "buffers_lost": 0, "scheduling": {
+                "continuity": {"status": "consistent"},
+                "monitored_threads": [{"tid": 7, "events": [{"opcode": 50,
+                    "correlated_stacks": [{"pid": 9, "tid": 19, "addresses": ["0x1234"]}]}]}]}}
+        trace = {"quality": {"status": "scanned", "incident_bounds": "insufficient"},
+                 "identity_trace": {"quality": complete}, "rundown_status": "requested"}
+        assessment = app.capture_assessment({"etw": trace})
+        self.assertEqual(assessment["incident_trace_candidates"], ["identity"])
+        self.assertEqual(assessment["assessed_trace"], "identity")
+        self.assertEqual(assessment["status"], "analysis_required")
+        self.assertTrue(any("primary: not all CPUs" in gap for gap in assessment["gaps"]))
+        for field, value in (("incident_bounds", "insufficient"), ("events_lost", 1),
+                             ("status", "partial_scan")):
+            with self.subTest(field=field):
+                original = complete[field]
+                complete[field] = value
+                self.assertEqual(app.capture_assessment({"etw": trace})["status"], "incomplete")
+                complete[field] = original
+        complete["scheduling"]["monitored_threads"][0]["events"] = []
+        self.assertEqual(app.capture_assessment({"etw": trace})["status"], "incomplete")
+        self.assertEqual(app.capture_assessment({})["status"], "incomplete")
+
+    def test_assessment_does_not_count_zero_frame_stack_as_evidence(self):
+        quality = {"status": "scanned", "incident_bounds": "all_cpu_bounds_cover",
+            "events_lost": 0, "buffers_lost": 0, "scheduling": {
+                "continuity": {"status": "consistent"},
+                "malformed_or_unknown_width_stacks": 1,
+                "monitored_threads": [{"tid": 7, "events": [{"opcode": 50,
+                    "correlated_stacks": [{"addresses": []}]}]}]}}
+        assessment = app.capture_assessment({"etw": {"quality": quality}})
+        self.assertTrue(any("no correlated stack" in gap for gap in assessment["gaps"]))
+        self.assertTrue(any("malformed or unknown-width" in gap for gap in assessment["gaps"]))
+
+    def test_identity_quality_and_late_recovery_selection_survive_export(self):
+        trace = {"status": "saved", "file": "stall.etl", "profile": "wait-stacks-v3",
+                 "identity_trace": {"file": "stall.identity.etl"},
+                 "post_trace": {"file": "stall.post.etl"}}
+        future = Mock()
+        future.result.return_value = trace
+        quality_row = {"status": "scanned", "scheduling": {
+            "ready_stack_context_candidates": [{"pid": 9, "tid": 19}]}}
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "trace_quality", return_value=quality_row) as quality, \
+                patch.object(app, "capture_identities", return_value={"processes": []}) as identities:
+            snapshot = {"event_utc": "2026-01-01T00:00:00+00:00",
+                        "monitor": {"thread_ids": {"hook": 7}}}
+            result = json.loads(Path(app.save_stall(snapshot, event_time=100, etw_future=future))
+                                .read_text(encoding="utf-8"))
+        self.assertEqual([Path(c.args[0]).name for c in quality.call_args_list],
+                         ["stall.etl", "stall.identity.etl", "stall.post.etl"])
+        self.assertTrue(all(c.kwargs["thread_ids"] == {"hook": 7} for c in quality.call_args_list))
+        identities.assert_called_once_with([9], thread_ids=[19])
+        self.assertIn("late live snapshot", result["etw"]["recovery_identities"]["selection"])
+        self.assertIn("quality", result["etw"]["identity_trace"])
+        self.assertIn("capture_assessment", result)
+
+    def test_post_worker_is_queued_before_identity_queries(self):
+        operations = []
+        recorder, posts = Mock(), Mock()
+        recorder.snapshot.return_value = {"status": "saved", "file": "stall.etl"}
+        posts.submit.side_effect = lambda *a: operations.append("post queued") or Mock()
+        def identities(*args, **kwargs):
+            operations.append("identities")
+            return {"processes": []}
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "capture_identities", side_effect=identities) as captured, \
+                patch.object(app, "python_stack_snapshot", return_value={}):
+            app.save_stall_trace("2026-01-01T00:00:00+00:00", 100, None, recorder,
+                                 [9], post_writer=posts, thread_ids=[7])
+        self.assertEqual(operations, ["post queued", "identities"])
+        captured.assert_called_once_with([9], thread_ids=[7])
+
     def test_raw_export_failure_keeps_frozen_history_and_other_evidence(self):
         snapshot = {"event_utc": "2026-01-01T00:00:00+00:00", "evidence": [{"kind": "test"}],
                     "raw_input": {"bins": [{"packets": 5}]}}
@@ -679,7 +757,8 @@ class StallDetectionTests(unittest.TestCase):
         snapshot = {"event_utc": "2026-01-01T00:00:00+00:00",
             "evidence": [{"kind": "motion_gap_with_catch_up", "duration_ms": 200},
                          {"kind": "delayed_windows_input", "duration_ms": 150}],
-            "event_timings": [{"kind": "delayed_windows_input", "enqueue_perf_counter_s": 100.2}],
+            "event_timings": [{"kind": "delayed_windows_input", "enqueue_perf_counter_s": 100.2,
+                              "dequeue_perf_counter_s": 101.3}],
             "monitor": {"thread_ids": {"hook": 7}}}
         future = Mock()
         future.result.return_value = {"status": "saved", "file": "stall.etl", "profile": "wait-stacks-v3"}
@@ -691,7 +770,7 @@ class StallDetectionTests(unittest.TestCase):
         self.assertEqual(args[:2], (os.path.join(folder, "stall.etl"), 100))
         self.assertAlmostEqual(args[2], 200)
         self.assertEqual(args[3], 7)
-        self.assertEqual(kwargs["required_end_s"], 100.2)
+        self.assertEqual(kwargs["required_end_s"], 101.3)
         self.assertEqual(saved["etw"]["quality"]["incident_bounds"], "insufficient")
 
     def test_callback_cpu_stays_paired_with_the_maximum_wall_callback(self):
@@ -721,6 +800,7 @@ class StallDetectionTests(unittest.TestCase):
 
     def test_supplemental_native_identity_failure_preserves_successful_etl_metadata(self):
         recorder = Mock()
+        recorder.snapshot_post.return_value = {"status": "saved"}
         recorder.snapshot.return_value = {"status": "saved", "file": "saved.etl"}
         with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
                 patch.object(app, "capture_identities",
@@ -732,6 +812,7 @@ class StallDetectionTests(unittest.TestCase):
 
     def test_rundown_warning_still_collects_post_flush_identities(self):
         recorder = Mock()
+        recorder.snapshot_post.return_value = {"status": "saved"}
         anchor = {"qpc_ticks": 1_000_000_000}
         recorder.snapshot.return_value = {
             "status": "saved_with_warnings", "file": "saved.etl", "clock_anchor": anchor,
@@ -748,6 +829,81 @@ class StallDetectionTests(unittest.TestCase):
         self.assertIn("Access denied", report["error"])
         self.assertEqual(report["identities"]["processes"], [{"pid": 9}])
         self.assertEqual(report["identities"]["selection_sample_offsets_ms"], [-1000])
+
+    def test_python_frames_are_bounded_and_do_not_export_paths_locals_or_source(self):
+        frame = None
+        for line in range(40):
+            frame = SimpleNamespace(f_code=SimpleNamespace(
+                co_filename=r"C:\private\user\monitor.py", co_name="work"),
+                f_lineno=line, f_back=frame, f_locals={"password": "do not export"})
+        with patch.object(app.sys, "_current_frames", return_value={i: frame for i in range(33)}):
+            result = app.python_stack_snapshot()
+        self.assertEqual(len(result["threads"]), 32)
+        self.assertTrue(result["threads_truncated"])
+        self.assertTrue(all(len(t["frames"]) == 32 and t["truncated"] for t in result["threads"]))
+        self.assertNotIn("private", json.dumps(result))
+        self.assertNotIn("password", json.dumps(result))
+        self.assertEqual(result["threads"][0]["frames"][0]["file"], "monitor.py")
+
+    def test_trace_primary_precedes_post_and_finalization_follows_matching_json(self):
+        recorder = Mock()
+        operations = []
+        def primary(path, event_time, cutoff):
+            operations.append("primary")
+            return {"status": "saved", "file": Path(path).name, "bundle_file": Path(path).name,
+                    "profile": "wait-stacks-v3", "retention_mode": "preserve"}
+        def post(path, event_time):
+            operations.append("post")
+            return {"status": "saved", "file": Path(path).with_suffix(".post.etl").name}
+        def complete(path, json_path):
+            data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+            self.assertEqual(Path(path).with_suffix(".json"), Path(json_path))
+            self.assertEqual(data["etw"]["retention_mode"], "preserve")
+            self.assertEqual(len(data["etw"]["python_stacks"]), 2)
+            self.assertIn("evidence_limits", data)
+            operations.append("complete")
+        recorder.snapshot.side_effect = primary
+        recorder.snapshot_post.side_effect = post
+        recorder.complete_bundle.side_effect = complete
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "capture_identities", return_value={"processes": []}), \
+                patch.object(app, "trace_quality", return_value={"incident_bounds": "insufficient"}) as quality:
+            utc = "2026-01-01T00:00:00+00:00"
+            trace = app.save_stall_trace(utc, 100, None, recorder)
+            future = Mock()
+            future.result.return_value = trace
+            app.save_stall({"event_utc": utc}, event_time=100, etw_future=future, etw_recorder=recorder)
+        self.assertEqual(operations, ["primary", "post", "complete"])
+        self.assertEqual(quality.call_count, 2)
+        self.assertEqual(quality.call_args.kwargs["required_end_s"], 105)
+
+    def test_second_primary_does_not_wait_for_first_post_capture(self):
+        recorder = Mock()
+        post_started, release_post = Event(), Event()
+        def primary(path, event_time, cutoff):
+            return {"status": "saved", "file": Path(path).name}
+        def post(path, event_time):
+            post_started.set()
+            if not release_post.wait(5):
+                raise OSError("test post capture timed out")
+            return {"status": "saved"}
+        recorder.snapshot.side_effect = primary
+        recorder.snapshot_post.side_effect = post
+        with patch.object(app.threading, "Thread", Thread), \
+                patch.object(app, "capture_identities", return_value={"processes": []}), \
+                app.ThreadPoolExecutor(max_workers=1) as posts, \
+                app.ThreadPoolExecutor(max_workers=1) as primaries:
+            try:
+                first = primaries.submit(app.save_stall_trace, "2026-01-01T00:00:00+00:00",
+                                         100, None, recorder, post_writer=posts).result(timeout=5)
+                self.assertTrue(post_started.wait(5))
+                second = primaries.submit(app.save_stall_trace, "2026-01-01T00:00:01+00:00",
+                                          101, None, recorder, post_writer=posts).result(timeout=5)
+                self.assertEqual(recorder.snapshot.call_count, 2)
+                self.assertFalse(first["_post_future"].done())
+                self.assertFalse(second["_post_future"].done())
+            finally:
+                release_post.set()
 
     def test_clock_fallback_is_labeled_and_invalid_comparison_preserves_incident(self):
         utc = "2026-01-01T00:00:00+00:00"
@@ -800,6 +956,7 @@ class StallDetectionTests(unittest.TestCase):
             self.assertEqual(len(list(Path(folder).iterdir())), 1)
 
             minimal = {"event_utc": snapshot["event_utc"]}
+            minimal["capture_assessment"] = app.capture_assessment(minimal)
             payload_bytes = len(json.dumps(minimal, separators=(",", ":")).encode("utf-8"))
             with patch.object(app, "STALL_SNAPSHOT_LIMIT", payload_bytes):
                 with self.assertRaisesRegex(OSError, "2 MiB"):

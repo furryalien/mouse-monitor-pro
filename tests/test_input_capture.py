@@ -290,6 +290,22 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(result["stop_reason"], "duration_limit")
         self.assertFalse(result["capture_may_be_active"])
 
+    def test_default_capture_survives_five_minutes_and_remains_bounded(self):
+        recorder, native = self.make()
+        with patch.object(capture.time, "perf_counter", return_value=100):
+            recorder.start()
+        pumped = threading.Event()
+        native.pump = lambda: pumped.set()
+        with patch.object(capture.time, "perf_counter", return_value=500):
+            self.assertTrue(pumped.wait(1))
+            self.assertFalse(native.closed.is_set())
+            self.packet(recorder, 100)
+            self.packet(recorder, 500)
+            self.assertEqual(recorder.report()["retained_packet_count"], 1)
+            recorder.stop()
+        self.assertTrue(native.closed.is_set())
+        self.assertNotEqual(recorder.report()["stop_reason"], "duration_limit")
+
     def test_concurrent_recorders_do_not_replace_registration(self):
         first, _ = self.make()
         second, second_native = self.make()

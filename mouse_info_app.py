@@ -804,22 +804,129 @@ def merge_time_rows(before, after, key):
     return sorted({row[key]: row for row in [*before, *after]}.values(), key=lambda row: row[key])
 
 
-def save_stall_trace(event_utc, event_time, cutoff, etw, process_ids=(), sample_offsets=()):
+def python_stack_snapshot():
+    identities = {t.ident: t.native_id for t in threading.enumerate()}
+    threads = []
+    current = sys._current_frames()
+    for ident, frame in list(current.items())[:32]:
+        frames = []
+        while frame is not None and len(frames) < 32:
+            frames.append({"file": os.path.basename(frame.f_code.co_filename)[:160],
+                           "function": frame.f_code.co_name[:160], "line": frame.f_lineno})
+            frame = frame.f_back
+        threads.append({"native_thread_id": identities.get(ident), "frames": frames,
+                        "truncated": frame is not None})
+    return {"perf_counter_s": time.perf_counter(), "threads": threads,
+            "threads_truncated": len(current) > len(threads),
+            "limitation": "Post-detection Python frames, not native waits or stall-time proof; shares the GIL."}
+
+
+def save_stall_post(path, event_time, etw):
+    return etw.snapshot_post(path, event_time), python_stack_snapshot()
+
+
+def finish_stall_trace(report, post_result):
+    report["post_trace"], frames = post_result
+    report["python_stacks"].append(frames)
+    if report["post_trace"].get("status") != "saved":
+        report["status"] = "saved_with_warnings"
+        report["error"] = "; ".join(filter(None, (report.get("error"),
+            report["post_trace"].get("error", "Post-window trace unavailable"))))
+
+
+def save_stall_trace(event_utc, event_time, cutoff, etw, process_ids=(), sample_offsets=(),
+                     post_writer=None, thread_ids=()):
     directory = export_dir("stalls")
     stamp = datetime.fromisoformat(event_utc).strftime("%Y%m%d_%H%M%S_%fZ")
-    path = unique_path(directory, "stall_" + stamp, ".etl")
+    for index in range(1, 101):
+        stem = "stall_" + stamp + ("_" + str(index) if index > 1 else "")
+        if not any(os.path.lexists(os.path.join(directory, stem + suffix))
+                   for suffix in (".etl", ".post.etl", ".identity.etl", ".json", ".capture.json")):
+            path = os.path.join(directory, stem + ".etl")
+            break
+    else:
+        raise OSError("No unused incident bundle name available")
     report = etw.snapshot(path, event_time, cutoff)
     if report.get("status") in ("saved", "saved_with_warnings"):
+        report["python_stacks"] = [python_stack_snapshot()]
+        if post_writer is not None:
+            report["_post_future"] = post_writer.submit(save_stall_post, path, event_time, etw)
         try:
-            report["identities"] = capture_identities(process_ids)
+            report["identities"] = (capture_identities(process_ids, thread_ids=thread_ids)
+                                    if thread_ids else capture_identities(process_ids))
         except (OSError, pywintypes.error) as error:
             logging.warning("Post-flush identity capture failed: %s", error)
             report["identities"] = {"status": "capture_failed", "error": type(error).__name__}
         report["identities"]["selection_sample_offsets_ms"] = list(sample_offsets)
+        if post_writer is None:
+            finish_stall_trace(report, save_stall_post(path, event_time, etw))
     return report
 
 
-def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_future=None, raw_input=None):
+def capture_assessment(snapshot):
+    trace = snapshot.get("etw", {})
+    gaps = []
+    usable = []
+    for label, item in (("primary", trace), ("identity", trace.get("identity_trace", {}))):
+        quality = item.get("quality", {})
+        scheduling = quality.get("scheduling", {})
+        if (quality.get("status") == "scanned"
+                and quality.get("incident_bounds") == "all_cpu_bounds_cover"
+                and scheduling.get("continuity", {}).get("status") == "consistent"
+                and quality.get("events_lost") == 0 and quality.get("buffers_lost") == 0):
+            usable.append(label)
+        if quality.get("status") != "scanned":
+            gaps.append(f"{label}: ETL scan unavailable or incomplete")
+        elif quality.get("incident_bounds") != "all_cpu_bounds_cover":
+            gaps.append(f"{label}: not all CPUs have CSwitch bounds around the incident")
+        if scheduling.get("continuity", {}).get("status") != "consistent":
+            gaps.append(f"{label}: scheduler continuity not established")
+        if quality.get("events_lost") or quality.get("buffers_lost"):
+            gaps.append(f"{label}: trace reports ETW losses; incident-local loss is unknown")
+        elif quality.get("events_lost") is None or quality.get("buffers_lost") is None:
+            gaps.append(f"{label}: ETL loss counters unavailable")
+        if scheduling.get("output_truncated") or scheduling.get("stack_index_truncated"):
+            gaps.append(f"{label}: scheduler/stack summary truncated; inspect retained ETL")
+        if scheduling.get("malformed_or_unknown_width_stacks"):
+            gaps.append(f"{label}: malformed or unknown-width stack records were rejected")
+    def thread_evidence(label):
+        return (trace if label == "primary" else trace["identity_trace"]).get(
+            "quality", {}).get("scheduling", {}).get("monitored_threads", [])
+    selected_label = max(usable, key=lambda label: sum(
+        any(stack.get("addresses") for stack in event.get("correlated_stacks", []))
+        for thread in thread_evidence(label)
+        for event in thread.get("events", []))) if usable else None
+    selected = (trace if selected_label == "primary" else trace.get("identity_trace", {})) if usable else {}
+    threads = selected.get("quality", {}).get("scheduling", {}).get("monitored_threads", [])
+    for thread in threads:
+        if not thread.get("events"):
+            gaps.append(f"{selected_label} TID {thread['tid']}: no monitor scheduler records retained")
+        elif not any(stack.get("addresses") for event in thread["events"]
+                     for stack in event.get("correlated_stacks", [])):
+            gaps.append(f"{selected_label} TID {thread['tid']}: no correlated stack in the bounded summary")
+    if not threads:
+        gaps.append("No monitor-thread scheduler evidence established")
+    if trace.get("post_trace", {}).get("quality", {}).get("incident_bounds") != "all_cpu_bounds_cover":
+        gaps.append("Post-window CPU bounds incomplete or unavailable")
+    if trace.get("rundown_status") != "requested":
+        gaps.append("Session-scoped process/image rundown request not confirmed")
+    return {"status": "analysis_required" if any(t.get("events") for t in threads) else "incomplete",
+            "incident_trace_candidates": usable, "assessed_trace": selected_label, "gaps": gaps,
+            "next_steps": [
+                "Open primary, identity and post ETLs with matching Windows/application symbols.",
+                "Follow each monitor thread's switch/ready chain; stack context is not lock ownership.",
+                "If resource ownership or CPU eligibility remains unknown, obtain a consented targeted "
+                "Win32k/wait-owner or scheduler-policy trace for that hypothesis.",
+                "For a device-path hypothesis, obtain a consented HID/USB/Bluetooth trace; "
+                "Raw Input is a user-mode receipt stream."],
+            "limitation": "No automatic root-cause verdict. Bounds, continuity and post-flush policy "
+                          "do not prove uninterrupted coverage, ownership, or historical eligibility. "
+                          "A successful rundown request does not prove complete module coverage. "
+                          "Inspect ETL lifetimes before attributing reused PIDs/TIDs."}
+
+
+def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_future=None, raw_input=None,
+               etw_recorder=None):
     cutoff = snapshot.get("capture_end_perf_counter_s")
     if detector is not None:
         detector.thread_ids["export"] = threading.get_native_id()
@@ -857,6 +964,9 @@ def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_f
     if etw_future is not None:
         try:
             snapshot["etw"] = etw_future.result()
+            post_future = snapshot["etw"].pop("_post_future", None)
+            if post_future is not None:
+                finish_stall_trace(snapshot["etw"], post_future.result())
         except OSError as error:
             logging.exception("Could not export stall ETW trace")
             snapshot["etw"] = {"status": "snapshot_failed", "error": str(error)}
@@ -875,13 +985,45 @@ def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_f
     if trace.get("file") and trace.get("profile") == "wait-stacks-v3":
         signals = {e["kind"]: e["duration_ms"] for e in snapshot.get("evidence", [])}
         spans = [(e["enqueue_perf_counter_s"] - signals[e["kind"]] / 1000,
-                  e["enqueue_perf_counter_s"]) for e in snapshot.get("event_timings", [])
+                  e.get("dequeue_perf_counter_s", e["enqueue_perf_counter_s"])) for e in snapshot.get("event_timings", [])
                  if e["kind"] in signals and e.get("enqueue_perf_counter_s") is not None]
         start = min([event_time - max(signals.values(), default=0) / 1000] + [lo for lo, _ in spans])
         end = max([event_time] + [hi for _, hi in spans])
+        thread_ids = snapshot.get("monitor", {}).get("thread_ids", {})
         snapshot["etw"]["quality"] = trace_quality(
             os.path.join(export_dir("stalls"), trace["file"]), event_time, (event_time - start) * 1000,
-            snapshot.get("monitor", {}).get("thread_ids", {}).get("hook"), required_end_s=end)
+            thread_ids.get("hook"), required_end_s=end, thread_ids=thread_ids)
+        identity = trace.get("identity_trace", {})
+        if identity.get("file"):
+            identity["quality"] = trace_quality(os.path.join(export_dir("stalls"), identity["file"]),
+                event_time, (event_time - start) * 1000, thread_ids.get("hook"),
+                required_end_s=end, thread_ids=thread_ids)
+        post = trace.get("post_trace", {})
+        if post.get("file"):
+            post["quality"] = trace_quality(os.path.join(export_dir("stalls"), post["file"]),
+                event_time, 0, required_end_s=event_time + STALL_POST_SECONDS, thread_ids=thread_ids)
+        candidates = {(item["pid"], item["tid"]) for item_trace in (trace, identity)
+                      for item in item_trace.get("quality", {}).get("scheduling", {}).get(
+                          "ready_stack_context_candidates", [])}
+        if candidates:
+            try:
+                trace["recovery_identities"] = capture_identities(
+                    sorted({pid for pid, _ in candidates})[:6],
+                    thread_ids=sorted({tid for _, tid in candidates})[:64])
+                trace["recovery_identities"]["selection"] = (
+                    "ReadyThread stack-context candidates from offline ETL analysis; late live snapshot, "
+                    "not incident-time ownership. Exited threads/processes may be unavailable.")
+            except (OSError, pywintypes.error) as error:
+                logging.warning("Recovery-context identity capture failed: %s", error)
+                trace["recovery_identities"] = {"status": "capture_failed", "error": type(error).__name__}
+        snapshot["evidence_limits"] = {
+            "pre_trace_interval": trace["quality"].get("incident_bounds", "unknown"),
+            "identity_trace_interval": identity.get("quality", {}).get("incident_bounds", "unavailable"),
+            "post_trace_interval": post.get("quality", {}).get("incident_bounds", "unavailable"),
+            "input_device_path": "No HID/USB/Bluetooth provider: Raw Input is user-mode receipt only",
+            "python_frames": "Post-detection only; no local variables or source text",
+            "verdict": "Captured evidence requires analysis; a root cause is not guaranteed"}
+    snapshot["capture_assessment"] = capture_assessment(snapshot)
     if "clock" in snapshot:
         try:
             anchor = snapshot.get("etw", {}).get("clock_anchor")
@@ -907,10 +1049,14 @@ def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_f
         raise OSError("Stall snapshot exceeds the 2 MiB limit")
     directory = export_dir("stalls")
     stamp = datetime.fromisoformat(snapshot["event_utc"]).strftime("%Y%m%d_%H%M%S_%fZ")
-    path = unique_path(directory, "stall_" + stamp, ".json")
+    bundle_file = trace.get("bundle_file") or trace.get("file")
+    path = (os.path.join(directory, os.path.splitext(bundle_file)[0] + ".json")
+            if bundle_file else unique_path(directory, "stall_" + stamp, ".json"))
     with open(path, "x", encoding="utf-8", newline="\n") as out:
         out.write(payload)
         out.write("\n")
+    if etw_recorder is not None and bundle_file:
+        etw_recorder.complete_bundle(os.path.join(directory, bundle_file), path)
     return path
 
 
@@ -1529,8 +1675,10 @@ TRANSLATIONS = {
         "stall_saved": "Stall snapshots: {} | Last: {} ms",
         "stall_error": "Could not save or open snapshots (check LocalAppData)",
         "enable_etw": "ETW wait stacks with stalls (admin; system-wide)",
+        "etw_rotate": "Automatic rotation (1 GiB; default)",
+        "etw_preserve": "Preserve all (stop ETW exports at disk safety floor)",
         "etw_off": "ETW off (select before stall recording)",
-        "etw_recording": "ETW: 128 MiB wait-stack ring; adds overhead; primary + identity .etl on stalls",
+        "etw_recording": "ETW: 128 MiB wait-stack ring; adds overhead; primary + identity + post .etl",
         "etw_error": "ETW failed: {} (JSON capture continues)",
         "overlay_style": "OVERLAY STYLING",
         "click_through": "Click-through mode",
@@ -1626,8 +1774,10 @@ TRANSLATIONS = {
         "stall_saved": "Снимки задержек: {} | Последняя: {} мс",
         "stall_error": "Ошибка записи или открытия снимков (проверьте LocalAppData)",
         "enable_etw": "ETW со стеками ожидания (админ; вся система)",
+        "etw_rotate": "Автоматическая ротация (1 ГиБ; по умолчанию)",
+        "etw_preserve": "Сохранять всё (до безопасного остатка на диске)",
         "etw_off": "ETW выключена (выберите до записи задержек)",
-        "etw_recording": "ETW: кольцо 128 МиБ со стеками; доп. нагрузка; основной и identity .etl",
+        "etw_recording": "ETW: кольцо 128 МиБ со стеками; доп. нагрузка; основной, identity и post .etl",
         "etw_error": "Ошибка ETW: {} (запись JSON продолжается)",
         "overlay_style": "СТИЛИЗАЦИЯ OVERLAY",
         "click_through": "Click-through (сквозь окно)",
@@ -2755,12 +2905,14 @@ class MainControlPanel:
         self.enable_summary = tk.BooleanVar(value=False)
         self.enable_stalls = tk.BooleanVar(value=False)
         self.enable_etw = tk.BooleanVar(value=False)
+        self.etw_retention = tk.StringVar(value="rotate")
         self.etw_status = tk.StringVar()
         self.stall_etw = None
         self.stall_raw_input = None
         self.stall_raw_error = None
         self.stall_pending_trace = None
         self.stall_trace_writer = None
+        self.stall_post_writer = None
         self.stall_threshold = tk.StringVar(value="100")
         self.stall_status = tk.StringVar()
         self.stalls = self.stall_writer = self.stall_performance = None
@@ -2935,8 +3087,13 @@ class MainControlPanel:
         threshold.pack(side="left")
         threshold.bind("<<ComboboxSelected>>", self.on_stall_threshold_change)
         self.etw_check = ttk.Checkbutton(self.frame, text=t["enable_etw"],
-                                         variable=self.enable_etw)
+                                         variable=self.enable_etw, command=self.refresh_etw_status)
         self.etw_check.pack(fill="x")
+        self.etw_retention_controls = []
+        for value, key in (("rotate", "etw_rotate"), ("preserve", "etw_preserve")):
+            option = ttk.Radiobutton(self.frame, text=t[key], variable=self.etw_retention, value=value)
+            option.pack(fill="x", padx=(18, 0))
+            self.etw_retention_controls.append(option)
         ttk.Label(self.frame, textvariable=self.etw_status, wraplength=360).pack(fill="x")
         self.refresh_etw_status()
         ttk.Button(self.frame, text=t["stall_folder"], command=self.open_stall_folder).pack(fill="x")
@@ -3401,7 +3558,8 @@ class MainControlPanel:
             process_ids.extend(sample.get("top_pids", {}).get("cpu_percent", []))
         self.stall_pending_trace = self.stall_trace_writer.submit(
             save_stall_trace, utc, at, None, self.stall_etw, list(dict.fromkeys(process_ids))[:6],
-            [s["offset_from_stall_ms"] for s in nearby])
+            [s["offset_from_stall_ms"] for s in nearby], self.stall_post_writer,
+            list(self.stalls.thread_ids.values()))
 
     def flush_stall(self, now, *, force=False):
         self.request_stall_trace()
@@ -3424,7 +3582,7 @@ class MainControlPanel:
                     snapshot["raw_input"] = {"status": "export_failed", "export_error": str(error)}
             trace, self.stall_pending_trace = self.stall_pending_trace, None
             future = self.stall_writer.submit(save_stall, snapshot, self.stall_performance,
-                                              event_time, self.stalls, trace, self.stall_raw_input)
+                                              event_time, self.stalls, trace, self.stall_raw_input, self.stall_etw)
             self.stall_writes.append((future, duration))
 
     def collect_stall_writes(self):
@@ -3445,6 +3603,8 @@ class MainControlPanel:
     def refresh_etw_status(self):
         if hasattr(self, "etw_check"):
             self.etw_check.state(["disabled" if self.stalls is not None else "!disabled"])
+        for control in getattr(self, "etw_retention_controls", ()):
+            control.state(["disabled" if self.stalls is not None or not self.enable_etw.get() else "!disabled"])
         if self.stall_etw is not None and self.stall_etw.error:
             self.etw_status.set(self.tr()["etw_error"].format(self.stall_etw.error))
         else:
@@ -4119,6 +4279,7 @@ class MainControlPanel:
         context = stall_session_context({"csv_enabled": self.enable_logging.get(),
             "heatmap_enabled": self.enable_heatmap.get(), "summary_enabled": self.enable_summary.get(),
             "etw_enabled": self.enable_etw.get(),
+            "etw_retention": self.etw_retention.get(),
             "display_mode": self.position_mode, "skin": self.skin_var.get(),
             "click_through": self.click_through.get(), "overlay_alpha": self.overlay_alpha.get()})
         now = time.perf_counter()
@@ -4134,10 +4295,12 @@ class MainControlPanel:
         if self.stall_etw is not None and self.stall_etw.handle.value:
             self.stall_etw.stop()
         if self.stall_etw is None or not self.stall_etw.handle.value:
-            self.stall_etw = LightEtwRecorder() if self.enable_etw.get() else None
+            self.stall_etw = LightEtwRecorder(retention=self.etw_retention.get()) if self.enable_etw.get() else None
         if self.stall_etw is not None and self.enable_etw.get():
+            self.stall_etw.maintain_storage(export_dir("stalls"))
             self.stall_etw.start()
             self.stall_trace_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stall-etw")
+            self.stall_post_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stall-etw-post")
         self.stall_performance = PerformanceSampler(self.stalls.thread_ids)
         self.stall_performance.start()
         self.stall_raw_error = None
@@ -4175,6 +4338,9 @@ class MainControlPanel:
         if self.stall_trace_writer is not None:
             self.stall_trace_writer.shutdown(wait=True)
             self.stall_trace_writer = None
+        if self.stall_post_writer is not None:
+            self.stall_post_writer.shutdown(wait=True)
+            self.stall_post_writer = None
         self.collect_stall_writes()
         if self.stall_etw is not None:
             self.stall_etw.stop()

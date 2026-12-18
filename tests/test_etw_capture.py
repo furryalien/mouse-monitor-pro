@@ -1,12 +1,15 @@
 from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import ctypes
 import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -35,6 +38,10 @@ class IdentityTests(unittest.TestCase):
         self.owner = self.enterContext(patch.object(etw._kernel, "GetProcessIdOfThread", return_value=9))
         self.enterContext(patch.object(etw, "_native_times",
             side_effect=lambda h, f: (self.births[9] + int(h), 0, int(h) * 100, 0)))
+        for api in ("GetPriorityClass", "GetThreadPriority", "GetThreadGroupAffinity",
+                    "GetProcessDefaultCpuSets", "GetThreadSelectedCpuSets",
+                    "GetProcessInformation", "GetThreadInformation"):
+            self.enterContext(patch.object(etw._kernel, api, return_value=0))
 
     def test_exact_lifetimes_reject_reused_parents_and_changed_thread_owners(self):
         self.owner.side_effect = [9, 8, etw.pywintypes.error(5, "GetProcessIdOfThread", "Access denied")]
@@ -64,6 +71,27 @@ class IdentityTests(unittest.TestCase):
         self.assertTrue(child["threads_truncated"])
         self.assertTrue(child["thread_scan_truncated"])
         self.assertLess(len(json.dumps(report).encode("utf-8")), 128 * 1024)
+
+    def test_preferred_low_cpu_threads_survive_probe_and_output_caps(self):
+        self.threads = [{"tid": tid, "pid": 9} for tid in range(1, 301)]
+        report = etw.capture_identities([9], [1, 300])
+        child = report["processes"][0]
+        self.assertEqual(self.open_thread.call_count, 256)
+        self.assertEqual([t["tid"] for t in child["threads"][:2]], [300, 1])
+        self.assertEqual(report["preferred_tids"], [1, 300])
+        self.assertIn(300, [call.args[2] for call in self.open_thread.call_args_list])
+
+    def test_thread_information_access_falls_back_without_losing_identity(self):
+        self.threads = [{"tid": 100, "pid": 9}]
+        handle = MagicMock()
+        handle.__int__.return_value = 100
+        self.open_thread.side_effect = [
+            etw.pywintypes.error(5, "OpenThread", "Access denied"), handle]
+        thread = etw.capture_identities([9])["processes"][0]["threads"][0]
+        self.assertEqual(thread["status"], "available")
+        self.assertEqual(thread["query_information_access_error"], 5)
+        self.assertEqual([call.args[0] for call in self.open_thread.call_args_list], [0x0840, 0x0800])
+        handle.Close.assert_called_once()
 
     def test_identity_byte_budget_truncates_long_localized_errors(self):
         self.processes = [{"pid": pid, "name": "\u4e00" * 259, "parent_pid": 0} for pid in range(9, 15)]
@@ -96,6 +124,205 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(report["status"], "clock_unavailable")
             self.assertIsNone(report["qpc_ticks"])
             json.dumps(report, allow_nan=False)
+
+    def test_scheduling_snapshots_preserve_native_values_and_errors(self):
+        def cpu_sets(handle, cpus, capacity, count):
+            cpus[0], cpus[1] = 23, 45
+            count._obj.value = 2
+            return 1
+        def affinity(handle, out):
+            out._obj.group, out._obj.mask = 1, 0xA
+            return 1
+        with patch.object(etw._kernel, "GetPriorityClass", return_value=32), \
+                patch.object(etw._kernel, "GetProcessDefaultCpuSets", side_effect=cpu_sets):
+            process = etw.scheduling_policy(9)
+        self.assertEqual(process["default_cpu_set_ids"], [23, 45])
+        self.assertEqual(process["priority_class"], 32)
+        with patch.object(etw._kernel, "GetThreadPriority", return_value=-1), \
+                patch.object(etw._kernel, "GetThreadGroupAffinity", side_effect=affinity):
+            thread = etw.scheduling_policy(9, thread=True)
+        self.assertEqual((thread["relative_priority"], thread["group"], thread["affinity_mask"]), (-1, 1, 10))
+        with patch.object(etw._kernel, "GetThreadPriority", return_value=0x7fffffff), \
+                patch.object(etw._kernel, "GetThreadGroupAffinity", return_value=0), \
+                patch.object(etw.ctypes, "get_last_error", return_value=5):
+            failed = etw.scheduling_policy(9, thread=True)
+        self.assertEqual(failed["errors"], {"priority": 5, "group_affinity": 5,
+                                         "selected_cpu_sets": 5, "power_throttling": 5})
+        self.assertNotIn("affinity_mask", failed)
+
+    def test_selected_cpu_sets_inheritance_overflow_and_power_masks(self):
+        def inherited(handle, cpus, capacity, count):
+            count._obj.value = 0
+            return 1
+        def power(handle, info_class, value, size):
+            self.assertEqual(info_class, 3)
+            self.assertEqual(size, 12)
+            self.assertEqual(value._obj.Version, 1)
+            value._obj.ControlMask, value._obj.StateMask = 1, 0
+            return 1
+        with patch.object(etw._kernel, "GetThreadSelectedCpuSets", side_effect=inherited), \
+                patch.object(etw._kernel, "GetThreadInformation", side_effect=power):
+            report = etw.scheduling_policy(9, thread=True)
+        self.assertEqual(report["selected_cpu_set_ids"], [])
+        self.assertEqual(report["power_throttling"], {"version": 1, "control_mask": 1, "state_mask": 0})
+
+        def overflow(handle, cpus, capacity, count):
+            count._obj.value = 300
+            return 0
+        with patch.object(etw._kernel, "GetThreadSelectedCpuSets", side_effect=overflow), \
+                patch.object(etw.ctypes, "get_last_error", return_value=122):
+            report = etw.scheduling_policy(9, thread=True)
+        self.assertNotIn("selected_cpu_set_ids", report)
+        self.assertEqual(report["required_cpu_set_count"], 300)
+        self.assertEqual(report["errors"]["selected_cpu_sets"], 122)
+
+
+class SchedulingEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.evidence = etw.SchedulingEvidence(1, 1.4, 1000, {"ui": 7})
+
+    def emit(self, opcode, at, payload, cpu=0, version=2, flags=0x40, stack=False):
+        event = etw.EventRecord()
+        event.EventHeader.ProviderId = etw.STACK_GUID if stack else etw.THREAD_GUID
+        event.EventHeader.EventDescriptor.Opcode = opcode
+        event.EventHeader.EventDescriptor.Version = version
+        event.EventHeader.Flags = flags
+        event.EventHeader.TimeStamp = at
+        event.BufferContext[0] = cpu
+        data = ctypes.create_string_buffer(payload)
+        event.UserDataLength, event.UserData = len(payload), ctypes.addressof(data)
+        self.evidence.consume(event, cpu)
+
+    def report(self):
+        return self.evidence.report(1, False)
+
+    def switch(self, at, incoming, outgoing, cpu=0):
+        self.emit(36, at, struct.pack("<IIbbBBBB", incoming, outgoing, 8, 4, 0, 0, 27, 0) +
+                  bytes([5, 0]) + bytes(8), cpu=cpu)
+
+    def test_continuity_mismatch_is_not_hidden_by_monitor_filter(self):
+        self.switch(900, 7, 3)
+        self.switch(1100, 9, 7)
+        self.switch(1200, 11, 99)
+        result = self.report()
+        self.assertEqual(result["continuity"]["tid_mismatches"], 1)
+        self.assertEqual(result["continuity"]["status"], "inconsistent")
+        events = result["monitored_threads"][0]["events"]
+        self.assertEqual(events[-1]["old_state_byte"], 5)
+        self.assertEqual(events[-1]["old_wait_reason_byte"], 27)
+        self.assertEqual(result["monitored_threads"][0]["observed_events"], 2)
+
+    def test_stack_join_uses_original_qpc_cpu_and_native_pointer_width(self):
+        self.emit(50, 1100, struct.pack("<I4x", 7))
+        self.emit(32, 1102, struct.pack("<QIIQ", 1100, 9, 19, 0xFFFF000012345678), stack=True)
+        self.emit(32, 1103, struct.pack("<QIII", 1100, 9, 19, 0x12345678), flags=0x20, stack=True)
+        self.emit(32, 1104, struct.pack("<QIIQ", 1100, 99, 22, 0x999), cpu=1, stack=True)
+        result = self.report()
+        row = result["monitored_threads"][0]["events"][0]
+        self.assertEqual([s["addresses"] for s in row["correlated_stacks"]],
+                         [["0xffff000012345678"], ["0x12345678"]])
+        self.assertEqual(result["ready_stack_context_candidates"], [{"pid": 9, "tid": 19}])
+        self.assertEqual([s["pointer_bits"] for s in row["correlated_stacks"]], [64, 32])
+
+    def test_unknown_short_schemas_and_pointer_width_are_explicit(self):
+        self.emit(36, 1100, bytes(4))
+        self.emit(36, 1200, bytes(24), version=99)
+        self.emit(50, 1300, struct.pack("<I4x", 7))
+        self.emit(32, 1301, struct.pack("<QIIQ", 1300, 9, 19, 1), flags=0, stack=True)
+        result = self.report()
+        self.assertEqual(result["continuity"]["status"], "unknown")
+        self.assertEqual(result["continuity"]["unsupported_or_short_events"], 2)
+        self.assertEqual(result["malformed_or_unknown_width_stacks"], 1)
+        self.assertNotIn("correlated_stacks", result["monitored_threads"][0]["events"][0])
+
+    def test_dense_capture_caps_events_stacks_and_serialized_output(self):
+        for at in range(1050, 1150):
+            self.emit(50, at, struct.pack("<I4x", 7))
+            self.emit(32, at + 1, struct.pack("<QII", at, 9, 19) + struct.pack("<Q", 1) * 192, stack=True)
+        result = self.report()
+        thread = result["monitored_threads"][0]
+        self.assertTrue(thread["events_truncated"])
+        self.assertEqual(thread["observed_events"], 100)
+        self.assertEqual(len(thread["events"]), 64)
+        self.assertEqual(len(thread["events"][-1]["correlated_stacks"][0]["addresses"]), 64)
+        self.assertTrue(thread["events"][-1]["correlated_stacks"][0]["frames_truncated"])
+        self.assertLessEqual(len(json.dumps(result, separators=(",", ":")).encode("utf-8")), 128 * 1024)
+
+    def test_summary_reduction_preserves_explicit_limits_and_partial_status(self):
+        self.evidence = etw.SchedulingEvidence(1, 1.4, 10000, {str(t): t for t in range(1, 17)})
+        for sample in range(100):
+            for tid in range(1, 17):
+                at = 10500 + sample * 16 + tid
+                self.emit(50, at, struct.pack("<I4x", tid))
+                for part in range(2):
+                    self.emit(32, at + 1, struct.pack("<QII", at, 9, 19) +
+                              struct.pack("<Q", 0xFFFF000012345678) * 64, stack=True)
+        result = self.evidence.report(1, True)
+        self.assertEqual(result["continuity"]["status"], "partial_scan")
+        self.assertTrue(result["output_truncated"])
+        self.assertTrue(all(t["events_truncated"] for t in result["monitored_threads"]))
+        self.assertLessEqual(len(json.dumps(result).encode("utf-8")), 128 * 1024)
+
+    def test_ambiguous_timestamp_and_cpu_do_not_select_a_waker(self):
+        self.emit(50, 1100, struct.pack("<I4x", 7))
+        self.switch(1100, 7, 9)
+        self.emit(32, 1101, struct.pack("<QIIQ", 1100, 9, 19, 0x1234), stack=True)
+        result = self.report()
+        self.assertEqual(result["ambiguous_timestamp_cpu_keys"], 1)
+        self.assertEqual(result["ready_stack_context_candidates"], [])
+        self.assertTrue(all("correlated_stacks" not in e
+                            for e in result["monitored_threads"][0]["events"]))
+
+    def test_post_context_and_unrelated_stacks_do_not_evict_incident_wake(self):
+        self.emit(50, 1390, struct.pack("<I4x", 7))
+        self.emit(32, 1391, struct.pack("<QIIQ", 1390, 9, 19, 0x1234), stack=True)
+        for at in range(1401, 1501):
+            self.emit(50, at, struct.pack("<I4x", 7))
+        for _ in range(5000):
+            self.emit(32, 1501, struct.pack("<QIIQ", 1500, 99, 22, 0x999), stack=True)
+        result = self.report()
+        thread = result["monitored_threads"][0]
+        self.assertEqual(len(thread["events"]), 3)
+        self.assertTrue(thread["events_truncated"])
+        self.assertTrue(result["stack_index_truncated"])
+        self.assertEqual(thread["events"][0]["correlated_stacks"][0]["addresses"], ["0x1234"])
+        self.assertEqual(result["ready_stack_context_candidates"], [{"pid": 9, "tid": 19}])
+
+    def test_schema_inventory_is_bounded_and_reports_omissions(self):
+        for version in range(100):
+            self.emit(50, 1100, struct.pack("<I4x", 7), version=version)
+        result = self.report()
+        self.assertEqual(len(result["event_schemas"]), 64)
+        self.assertEqual(result["schema_events_omitted"], 36)
+
+    def test_unmonitored_scheduler_collision_also_blocks_stack_join(self):
+        for monitored_first in (True, False):
+            with self.subTest(monitored_first=monitored_first):
+                self.setUp()
+                for tid in ((7, 99) if monitored_first else (99, 7)):
+                    self.emit(50, 1100, struct.pack("<I4x", tid))
+                self.emit(32, 1101, struct.pack("<QIIQ", 1100, 9, 19, 0x1234), stack=True)
+                result = self.report()
+                self.assertEqual(result["ambiguous_timestamp_cpu_keys"], 1)
+                self.assertEqual(result["ready_stack_context_candidates"], [])
+
+    def test_truncated_scheduler_records_cannot_establish_continuity(self):
+        self.emit(36, 1100, struct.pack("<II", 7, 9))
+        self.emit(36, 1200, struct.pack("<II", 9, 7))
+        self.emit(50, 1300, struct.pack("<I", 7))
+        result = self.report()
+        self.assertEqual(result["continuity"]["status"], "unknown")
+        self.assertEqual(result["continuity"]["unsupported_or_short_events"], 3)
+        self.assertEqual(result["monitored_threads"][0]["events"], [])
+
+    def test_zero_frame_stack_is_rejected_without_waker_candidate(self):
+        self.emit(50, 1100, struct.pack("<I4x", 7))
+        self.emit(32, 1101, struct.pack("<QII", 1100, 9, 19), stack=True)
+        result = self.report()
+        self.assertEqual(result["malformed_or_unknown_width_stacks"], 1)
+        self.assertEqual(result["stack_events_in_window"], 0)
+        self.assertEqual(result["ready_stack_context_candidates"], [])
+        self.assertNotIn("correlated_stacks", result["monitored_threads"][0]["events"][0])
 
 
 class QualityTests(unittest.TestCase):
@@ -242,14 +469,51 @@ class EtwTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"keep")
             self.control_api.assert_not_called()
             path = Path(directory) / "new.etl"
-            for budget, free in [(etw.TRACE_BUDGET_BYTES, 10**12), (0, 0)]:
-                self.recorder.bytes_written = budget
-                with patch.object(etw.shutil, "disk_usage", return_value=MagicMock(free=free)), \
-                        self.assertLogs(level="ERROR"):
-                    result = self.recorder.snapshot(str(path), 10)
-                self.assertEqual(result["status"], "snapshot_failed")
-                self.assertFalse(path.exists())
+            with patch.object(etw.shutil, "disk_usage", return_value=MagicMock(free=0)), \
+                    self.assertLogs(level="ERROR"):
+                result = self.recorder.snapshot(str(path), 10)
+            self.assertEqual(result["status"], "snapshot_failed")
+            self.assertFalse(path.exists())
             self.assertEqual(self.recorder.handle.value, 123)
+
+    def test_lifetime_written_counter_does_not_prevent_complete_new_bundle(self):
+        self.recorder.start()
+        self.recorder.bytes_written = etw.TRACE_BUDGET_BYTES * 10
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stall_20261218_160857_141675Z.etl"
+            def flush(handle, name, props, operation):
+                if operation != 3:
+                    return 0
+                p = props._obj
+                Path(ctypes.wstring_at(ctypes.addressof(p) + p.LogFileNameOffset)).write_bytes(b"trace")
+                return 0
+            self.control_api.side_effect = flush
+            result = self.recorder.snapshot(str(path), 10)
+            self.assertEqual(result["status"], "saved")
+            self.assertTrue(path.with_suffix(".identity.etl").exists())
+            with patch.object(etw.time, "perf_counter", return_value=12), \
+                    patch.object(etw.time, "sleep") as sleep:
+                sleep.side_effect = lambda _: self.assertFalse(self.recorder.lock.locked())
+                post = self.recorder.snapshot_post(str(path), 10)
+            sleep.assert_called_once_with(3)
+            self.assertEqual(post["status"], "saved")
+            self.assertTrue(path.with_suffix(".post.etl").exists())
+            path.with_suffix(".json").write_text("{}")
+            self.recorder.complete_bundle(str(path), str(path.with_suffix(".json")))
+            self.assertEqual(len(json.loads(path.with_suffix(".capture.json").read_text())["files"]), 4)
+            self.assertEqual(self.recorder.storage.pending, {})
+
+    def test_post_failure_preserves_primary_and_is_explicit(self):
+        self.recorder.start()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "incident.etl"
+            path.write_bytes(b"primary")
+            self.control_api.return_value = 5
+            with patch.object(etw.time, "sleep"), self.assertLogs(level="ERROR"):
+                result = self.recorder.snapshot_post(str(path), 10)
+            self.assertEqual(result["status"], "post_capture_failed")
+            self.assertEqual(path.read_bytes(), b"primary")
+            self.assertFalse(path.with_suffix(".post.etl").exists())
 
     def test_identity_flush_failure_preserves_successful_primary(self):
         self.recorder.start()
@@ -383,6 +647,146 @@ class EtwTests(unittest.TestCase):
         self.control_api.return_value = 4201
         self.recorder.stop()
         self.assertEqual(self.recorder.handle.value, 0)
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(etw.shutil, "disk_usage", return_value=MagicMock(free=10**12)))
+        self.storage = etw.IncidentStorage()
+
+    def bundle(self, index):
+        path = self.directory / f"stall_20261218_160857_141675Z_{index}.etl"
+        self.storage.prepare(path, 10000)
+        path.write_bytes(b"trace")
+        path.with_suffix(".identity.etl").write_bytes(b"identity")
+        path.with_suffix(".post.etl").write_bytes(b"post")
+        path.with_suffix(".json").write_text("{}")
+        self.storage.complete(path, path.with_suffix(".json"))
+        os.utime(path.with_suffix(".capture.json"), ns=(index, index))
+        return path
+
+    def test_rotation_removes_only_oldest_complete_unchanged_bundle(self):
+        first, second = self.bundle(1), self.bundle(2)
+        unrelated = self.directory / "stall_20261218_160858_141675Z.etl"
+        unrelated.write_bytes(b"legacy")
+        used = sum(p.stat().st_size for p in self.directory.iterdir() if p != unrelated)
+        with patch.object(etw, "TRACE_BUDGET_BYTES", used + 999):
+            self.storage.prepare(self.directory / "new.etl", 1000)
+        self.assertFalse(first.exists())
+        self.assertFalse(first.with_suffix(".json").exists())
+        self.assertTrue(second.exists())
+        self.assertEqual(unrelated.read_bytes(), b"legacy")
+        self.assertEqual(self.storage.rotated, 1)
+
+    def test_changed_hash_blocks_eviction_without_deleting_any_member(self):
+        path = self.bundle(1)
+        path.write_bytes(b"other")
+        before = set(self.directory.iterdir())
+        with patch.object(etw, "TRACE_BUDGET_BYTES", 1000), self.assertLogs(level="WARNING"), \
+                self.assertRaises(OSError):
+            self.storage.prepare(self.directory / "new.etl", 1000)
+        self.assertEqual(set(self.directory.iterdir()), before)
+        self.assertEqual(path.read_bytes(), b"other")
+
+    def test_invalid_receipt_never_authorizes_deletion_or_displaces_good_bundle(self):
+        path = self.bundle(1)
+        malformed = self.directory / "stall_invalid.capture.json"
+        malformed.write_text("[]")
+        with self.assertLogs(level="WARNING"), self.assertRaises(OSError):
+            self.storage.prepare(self.directory / "new.etl", 1000)
+        self.assertTrue(path.exists())
+        self.assertTrue(malformed.exists())
+
+    def test_preserve_ignores_rotation_budget_but_obeys_disk_floor(self):
+        path = self.bundle(1)
+        storage = etw.IncidentStorage("preserve")
+        with patch.object(etw, "TRACE_BUDGET_BYTES", 0):
+            storage.prepare(self.directory / "new.etl", 1000)
+        with patch.object(etw.shutil, "disk_usage", return_value=MagicMock(free=etw.MIN_FREE_BYTES)), \
+                self.assertRaises(OSError):
+            storage.prepare(self.directory / "another.etl", 1000)
+        self.assertTrue(path.exists())
+
+    def test_primary_admission_never_hashes_or_evicts_and_maintenance_hashes_without_lock(self):
+        path = self.bundle(1)
+        used = sum(p.stat().st_size for p in self.directory.iterdir())
+        original_hash = self.storage._hash
+        def unlocked_hash(member):
+            self.assertTrue(self.storage.lock.acquire(blocking=False))
+            self.storage.lock.release()
+            return original_hash(member)
+        with patch.object(etw, "TRACE_BUDGET_BYTES", used + 999):
+            with patch.object(self.storage, "_hash", side_effect=AssertionError("primary hashed")), \
+                    self.assertRaises(OSError):
+                self.storage.prepare(self.directory / "new.etl", 1000, allow_rotation=False)
+            self.assertTrue(path.exists())
+            with patch.object(self.storage, "_hash", side_effect=unlocked_hash):
+                self.storage.maintain(self.directory, 1000)
+        self.assertFalse(path.exists())
+        self.assertFalse(self.storage.pending)
+
+    def test_primary_admission_completes_while_bundle_finalization_hash_is_blocked(self):
+        path = self.directory / "stall_20261218_160857_141675Z.etl"
+        self.storage.prepare(path, 10000)
+        path.write_bytes(b"trace")
+        path.with_suffix(".json").write_text("{}")
+        hashing, release = Event(), Event()
+        original_hash = self.storage._hash
+        def blocked_hash(member):
+            hashing.set()
+            if not release.wait(5):
+                raise OSError("test hashing timed out")
+            return original_hash(member)
+        with patch.object(self.storage, "_hash", side_effect=blocked_hash), ThreadPoolExecutor(2) as workers:
+            completion = workers.submit(self.storage.complete, path, path.with_suffix(".json"))
+            try:
+                self.assertTrue(hashing.wait(5))
+                workers.submit(self.storage.prepare, self.directory / "next.etl", 10000,
+                               allow_rotation=False).result(timeout=2)
+                self.assertIn(str(path), self.storage.pending)
+                self.assertFalse(completion.done())
+            finally:
+                release.set()
+            completion.result(timeout=5)
+        self.assertTrue(path.with_suffix(".capture.json").exists())
+
+    def test_finalization_retains_changed_member_without_publishing_receipt(self):
+        path = self.directory / "stall_20261218_160857_141675Z.etl"
+        self.storage.prepare(path, 10000)
+        path.write_bytes(b"trace")
+        path.with_suffix(".json").write_text("{}")
+        original_hash = self.storage._hash
+        def changed_hash(member):
+            digest = original_hash(member)
+            if member == path:
+                member.write_bytes(b"changed by another writer")
+            return digest
+        with patch.object(self.storage, "_hash", side_effect=changed_hash), \
+                self.assertRaisesRegex(OSError, "changed during finalization"):
+            self.storage.complete(path, path.with_suffix(".json"))
+        self.assertFalse(path.with_suffix(".capture.json").exists())
+        self.assertIn(str(path), self.storage.pending)
+
+    def test_pending_reservations_cannot_be_reused_or_rotated(self):
+        with patch.object(etw, "TRACE_BUDGET_BYTES", 1000):
+            path = self.directory / "pending.etl"
+            self.storage.prepare(path, 600)
+            path.write_bytes(b"primary")
+            with self.assertRaises(OSError):
+                self.storage.prepare(self.directory / "new.etl", 600)
+        self.assertEqual(path.read_bytes(), b"primary")
+
+    def test_completion_requires_matching_json_and_never_overwrites_receipt(self):
+        path = self.bundle(1)
+        original = path.with_suffix(".capture.json").read_bytes()
+        self.storage.pending[str(path)] = 10000
+        with self.assertRaises(OSError):
+            self.storage.complete(path, self.directory / "other.json")
+        with self.assertRaises(FileExistsError):
+            self.storage.complete(path, path.with_suffix(".json"))
+        self.assertEqual(path.with_suffix(".capture.json").read_bytes(), original)
+        self.assertIn(str(path), self.storage.pending)
 
 
 @unittest.skipUnless(os.environ.get("MMP_TEST_ETW") == "1", "Opt-in native system ETW test")

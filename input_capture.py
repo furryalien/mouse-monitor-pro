@@ -247,10 +247,10 @@ class _Native:
 
 
 class RawMouseRecorder:
-    """Explicit, single-use capture session with bounded storage and runtime.
+    """Explicit, single-use capture session with bounded storage.
 
-    Defaults: 40 seconds history, 65,536 packets, 16 device identities, 5 minutes
-    maximum runtime, and 2 seconds per lifecycle wait. start() raises RuntimeError
+    Defaults: 40 seconds history, 65,536 packets, 16 device identities, no
+    runtime limit, and 2 seconds per lifecycle wait. start() raises RuntimeError
     on startup failure/timeout or session reuse; stop() raises RuntimeError when
     timely shutdown/native cleanup cannot be confirmed. Earlier capture failures
     remain explicit statuses/errors even when stop() confirms cleanup successfully.
@@ -259,10 +259,11 @@ class RawMouseRecorder:
     """
 
     def __init__(self, *, retention_seconds=40, max_packets=65536, max_devices=16,
-                 max_duration=300, wait_timeout=2, _native_factory=_Native):
-        for value, lower, upper in ((retention_seconds, 35, 120),
-                                    (max_duration, .05, 3600),
-                                    (wait_timeout, .01, 10)):
+                 max_duration=None, wait_timeout=2, _native_factory=_Native):
+        bounds = [(retention_seconds, 35, 120), (wait_timeout, .01, 10)]
+        if max_duration is not None:
+            bounds.append((max_duration, .05, 3600))
+        for value, lower, upper in bounds:
             if isinstance(value, bool) or not math.isfinite(value) or not lower <= value <= upper:
                 raise ValueError("invalid bounded capture configuration")
         if type(max_packets) is not int or not 1 <= max_packets <= 262144:
@@ -331,7 +332,7 @@ class RawMouseRecorder:
                     self._status = "running"
             self._ready.set()
             while not self._cancel.is_set():
-                if time.perf_counter() - self._started >= self._duration:
+                if self._duration is not None and time.perf_counter() - self._started >= self._duration:
                     self._reason = "duration_limit"
                     break
                 self._native.pump()

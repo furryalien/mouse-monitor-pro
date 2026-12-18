@@ -131,14 +131,17 @@ Original UTC event timestamps and filenames are never rewritten.
 Windows build, Python version/architecture, logical processor count and settings
 at recording start (exports, display mode, skin, opacity and click-through).
 It does not retain source paths, usernames, window contents or command lines.
-ETW wait stacks supplement these measurements when separately enabled. Python-level
-stacks and verbose input/GPU tracing still require targeted follow-up investigations.
+ETW wait stacks supplement these measurements when separately enabled, along with
+bounded post-detection Python frames. Verbose input/GPU tracing still requires
+targeted follow-up investigations.
 
 ### Optional ETW wait-stack flight recorder
 
 Select **ETW wait stacks with stalls (admin; system-wide)** **before** enabling stall
 recording, then enable **Save stalls + process usage (.json)** and start monitoring.
-The ETW selection is locked until stall recording stops. It is off by default,
+Choose an ETW storage sub-option: **Automatic rotation (1 GiB; default)** or
+**Preserve all (stop ETW exports at disk safety floor)**. These controls are
+locked until stall recording stops. ETW itself is off by default,
 does not auto-elevate, and does nothing without stall recording. When needed, launch
 the app explicitly as administrator; the usual `run_as_user.ps1` launcher deliberately
 runs it unelevated. Failure to acquire ETW permissions or an available system-logger
@@ -151,8 +154,9 @@ logging, polling consumer or sampled CPU profiling:
 - Process/thread lifetime and image loads provide PID/TID/module identity.
 - Context switches and ready-thread events distinguish running, waiting and
   runnable-but-not-scheduled monitor threads in WPA's **CPU Usage (Precise)** view.
-  Stack walks on **CSwitch (36)** and **ReadyThread (50)** identify the native
-  switch-out/wait call and the waking path. They are system-wide, not PID-filtered.
+  Stack walks on **CSwitch (36)** show resumed continuations, not the outgoing
+  blocking call. **ReadyThread (50)** stacks show waking context, not proven
+  resource ownership. They are system-wide, not PID-filtered.
 - DPC and ISR events expose interrupt/driver execution that one-second averages miss.
 - Disk I/O initiation/completion, disk filename mappings and hard faults help
   correlate storage/paging waits and identify the affected file.
@@ -177,23 +181,77 @@ targeted WPR device/input or GPU profile rather than enabling everything continu
 
 At first detection, a dedicated worker flushes the ring to `stall_<UTC>.etl`,
 without waiting for 250 ms incident grouping, rundown, or the JSON post-window.
-This favors preserving the lead-up to the stall over ETW
-post-history; JSON sampling still collects its usual post-window. Overlapping incidents can
+After the identity export, a separate worker waits until trigger +5 seconds and
+flushes again to `stall_<UTC>.post.etl`. Subsequent primary captures do not queue
+behind that wait. The primary is not delayed to gather post-history;
+the separate files may overlap, and ring retention still depends on event volume.
+JSON sampling collects its usual post-window. Overlapping incidents can
 therefore include overlapping events. Stop/uncheck finishes queued captures before
 releasing ETW; an uneventful session creates no ETL. Normal exit also releases the
 session. The existing cooldown and 100-incident session limit apply to ETL snapshots
-too. Each recorder has a 1 GiB cumulative ETL output budget and reserves a full
-ring plus headers above a 512 MiB free-space floor before each flush. On refusal,
-JSON and Raw Input capture continue with an explicit ETW error. This is a
-per-recorder budget, not a global folder quota; old files are never auto-deleted.
+too. Each incident reserves three rings plus header allowances and 2 MiB for JSON
+above a **512 MiB free-space safety floor** before exporting:
 
-After capture, a bounded offline reader checks per-CPU CSwitch first/last
-timestamps against the incident interval and reports `etw.quality` in JSON and
-the viewer. Missing pre-stall bounds are explicit even when ETW reports zero
-losses. Bounds are not continuous coverage or causal proof; idle CPUs may not
-switch. Scanning is limited to five seconds/two million events and reports
-partial/error states and elapsed time. It runs on the export worker, after
-the primary trace is safe, but can contend for the Python GIL.
+- **Automatic rotation (default):** evicts the oldest completed recorder-owned
+  bundles when needed to fit the 1 GiB managed-bundle budget or disk safety floor.
+  Maintenance prepares headroom before recording starts and after bundle
+  completion, never hashing or evicting on the primary-flush path. If headroom
+  is unavailable, an incident reports an explicit refusal instead of waiting
+  for eviction while its ring history is overwritten.
+  A bundle comprises JSON, primary/identity/post ETLs that were actually saved, and
+  a `.capture.json` ownership receipt with member sizes and SHA-256 hashes.
+  Rotation verifies hashes before deleting the listed files. It never deletes
+  legacy files without receipts, unrelated files, changed/unverified bundles or
+  pending captures. Unverified receipts can block exports rather than risk data.
+- **Preserve all:** never rotates; exports continue while there is sufficient
+  space to reserve another bundle above the safety floor.
+
+The managed budget is not a quota on legacy/unrelated folder contents. These
+still consume disk free space. On refusal, JSON and Raw Input continue with an
+explicit ETW error. Failed/incomplete exports without a completed receipt remain
+protected and may require manual cleanup; failed finalization is reported. The
+lifetime bytes-written counter is diagnostic, not a reason to reject a later bundle.
+
+After capture, a bounded offline reader checks **primary, identity and post**
+ETLs separately. The identity ring can retain incident events missing from the
+primary, as well as later rundown; bounds are never unioned into a continuous
+history claim. Each `quality` includes per-CPU first/last switches, adjacent-TID
+continuity checks, schema versions/lengths and ETL loss counters. The incident
+interval includes the triggering event's dequeue and grouped evidence; post
+bounds are checked through +5 seconds. Missing history remains explicit even
+with zero reported losses. Bounds and continuity are not causal proof; idle
+CPUs may not switch and some missing events cannot be detected this way.
+
+The reader retains bounded raw CSwitch/ReadyThread records for up to 16 monitor
+TIDs, correlating stacks by original event QPC and CPU. State/reason bytes remain
+raw for schema-aware analysis. It caps records at 64 per TID, retaining at most
+two events after the incident so later activity cannot displace the incident.
+A recent stack index has 4096 entries; stacks already matched to retained monitor
+events are preserved separately. Timestamp/CPU collisions with differing scheduler
+records are marked ambiguous rather than assigned a wake context. Frames are capped
+at 64 and output stacks at two per event. The JSON summary
+is reduced if it exceeds 128 KiB per trace, with explicit truncation flags;
+complete retained events remain in the ETL. Unknown schemas, pointer widths,
+partial scans and absent stack matches are not success evidence.
+
+Post-flush identities prefer supplied monitor TIDs before lifetime CPU ranking.
+Thread-selected CPU sets and process/thread power-throttling masks supplement
+priority and affinity; access/query failures are explicit. Empty selected CPU
+sets inherit defaults, and CPU-set IDs are not processor indexes. These snapshots
+do not reconstruct historical effective QoS or eligibility. ReadyThread stack
+context selects a separate late identity/policy snapshot (up to six PIDs);
+exited contexts may already be unavailable and exact lifetimes must be checked
+before attributing reused IDs. The post-window worker is queued before live
+identity probes, so those queries do not postpone its requested +5-second flush.
+
+Every new incident has `capture_assessment`, visible in the viewer, listing
+evidence gaps, candidate incident ETLs and follow-up analysis/capture. It never
+declares a root cause. Matching symbols and hypothesis-specific Win32k/wait-owner,
+scheduler-policy or device tracing may still be necessary; those broader
+providers and dumps are **not** enabled automatically. Scanning is limited to
+20 seconds/five million events **per trace** (up to three scans), with explicit
+partial/error states and elapsed time. It runs after the traces are safe but can
+contend for the Python GIL.
 
 ### Independent Raw Input context
 
@@ -208,6 +266,9 @@ The export preserves the initial pre-stall snapshot when later collection would
 evict it, replaces overlapping bins rather than adding them, and marks missing
 coverage explicitly. Per-bin device detail retains the two busiest devices;
 aggregate packet counts remain exact and omitted device packets are reported.
+The receiver now runs for the recording session instead of automatically stopping
+after five minutes. Its memory remains bounded to 40 seconds, 65,536 packets and
+16 devices; coverage gaps and truncation remain explicit.
 
 Raw Input is a second **user-mode receipt stream**, not a hardware timestamp or
 HID/USB/Bluetooth trace. It shares this process and Python GIL with the hook and
@@ -227,12 +288,25 @@ evidence for the monitor and up to five recent top-CPU candidates. `etw.identiti
 retains process basenames, exact process/thread creation FILETIME ticks, lifetime
 thread CPU and up to three parent levels, with lifetime checks against reused parent
 PIDs. Changed thread owners, exited/inaccessible records and truncation are explicit.
-At most 256 threads are probed per selected process; the 64 highest lifetime-CPU
-threads are retained, within a 128 KiB identity budget. Ranking is not stall-time CPU.
+At most 256 threads are probed per selected process; supplied monitor/recovery TIDs
+take precedence over lifetime-CPU ranking in the 64-thread output, within a 128 KiB
+identity budget. Ranking is not stall-time CPU.
+The snapshot also records process priority class/default CPU set IDs and thread
+relative priority/group affinity when accessible, with native errors otherwise.
+These are post-flush observations, not the policy in force during the stall;
+default CPU sets are not effective per-thread placement, and selected thread
+CPU sets and QoS remain uncaptured.
 No executable paths, command lines or arbitrary thread descriptions are read or saved
 by this supplemental snapshot. It runs only after a saved ETL, not in the hook/UI
 or the continuous sampling loop. This is post-flush evidence, not historical
 rundown: validate creation times before associating IDs with retained ETW events.
+
+Two bounded Python stack snapshots surround the post-window wait, retaining at
+most 32 threads and 32 frames per thread (file basenames, function names and line
+numbers only; no locals or source text). They can identify monitor-side work but
+share the GIL and are taken after detection, not at the original physical delay.
+The JSON and viewer expose missing/truncated trace coverage rather than certifying
+that every incident has a conclusive root cause.
 
 Open the ETL in **Windows Performance Analyzer**, using the JSON raw QPC trigger,
 fresh pre-flush UTC/QPC anchor and monitor PID/native thread IDs to correlate the incident.

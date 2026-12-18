@@ -50,7 +50,7 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("Dispatcher/ReadyThread", report)
         self.assertIn("12.5 ms", report)
         self.assertIn("Access &lt;denied&gt;", report)
-        self.assertIn("switch-out stacks", report)
+        self.assertIn("resumed continuations, not outgoing blocking calls", report)
         self.assertIn("fresh pre-flush UTC/QPC anchor", report)
         self.assertIn("Post-flush process and thread identities", report)
         self.assertNotIn("No sampled stacks are collected", report)
@@ -104,6 +104,53 @@ class ViewerTests(unittest.TestCase):
         self.data["raw_input"]["bins"] = []
         self.data["raw_input"]["merge"] = []
         with self.assertRaisesRegex(ValueError, "merge"):
+            self.read()
+
+    def test_post_trace_python_frames_and_scheduling_policy_are_visible_and_validated(self):
+        self.data["etw"] = {
+            "retention_mode": "rotate", "rotated_bundles": 2,
+            "post_trace": {"file": "<post>.etl", "status": "saved",
+                           "quality": {"incident_bounds": "insufficient"}},
+            "python_stacks": [{"limitation": "Post-detection only", "threads": [
+                {"native_thread_id": 7, "frames": [{"file": "monitor.py", "function": "<work>", "line": 23}]}]}],
+            "identities": {"processes": [{"pid": 4, "scheduling": {"priority_class": 32},
+                "threads": [{"tid": 7, "scheduling": {"group": 1, "affinity_mask": 10}}]}]}}
+        report = viewer.render(self.read(), self.path.name)
+        for expected in ("&lt;post&gt;.etl", "insufficient", "rotate", "Post-detection Python stacks",
+                         "monitor.py", "&lt;work&gt;", "Post-flush scheduling policy", "affinity_mask"):
+            self.assertIn(expected, report)
+        self.assertNotIn("<work>", report)
+        self.data["etw"]["python_stacks"][0]["threads"][0]["frames"] = [5]
+        with self.assertRaisesRegex(ValueError, "frames"):
+            self.read()
+        self.data["etw"]["python_stacks"] = []
+        self.data["etw"]["post_trace"] = []
+        with self.assertRaisesRegex(ValueError, "post_trace"):
+            self.read()
+
+    def test_new_identity_scheduler_assessment_and_recovery_fields_are_escaped(self):
+        self.data["capture_assessment"] = {"status": "incomplete", "gaps": ["Missing <owner>"],
+                                         "next_steps": ["Capture <trace>"]}
+        self.data["etw"] = {
+            "identity_trace": {"quality": {"scheduling": {
+                "continuity": {"status": "inconsistent", "tid_mismatches": 1},
+                "monitored_threads": [{"tid": 7, "events": [{"opcode": 50,
+                    "correlated_stacks": [{"addresses": ["<address>"]}]}]}]}}},
+            "recovery_identities": {"selection": "<late snapshot>", "processes": [{
+                "pid": 9, "name": "<context>", "threads": [{"tid": 19, "scheduling": {
+                    "selected_cpu_set_ids": [], "power_throttling": {"state_mask": 1}}}]}]}}
+        report = viewer.render(self.read(), self.path.name)
+        for expected in ("Retained scheduling history (identity)", "inconsistent", "Missing &lt;owner&gt;",
+                         "Capture &lt;trace&gt;", "&lt;address&gt;", "&lt;context&gt;",
+                         "&lt;late snapshot&gt;", "selected_cpu_set_ids", "power_throttling"):
+            self.assertIn(expected, report)
+        self.assertNotIn("<address>", report)
+        self.data["etw"]["identity_trace"]["quality"]["scheduling"]["monitored_threads"][0]["events"] = [5]
+        with self.assertRaisesRegex(ValueError, "events"):
+            self.read()
+        self.data["etw"] = {}
+        self.data["capture_assessment"]["gaps"] = [5]
+        with self.assertRaisesRegex(ValueError, "gaps"):
             self.read()
 
     def test_triage_uses_covering_interval_not_highest_nearby_value(self):
