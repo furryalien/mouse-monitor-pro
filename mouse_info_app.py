@@ -36,7 +36,8 @@ from win32com.shell import shell, shellcon
 from collections import deque
 
 if getattr(sys, "frozen", False):
-    from etw_capture import LightEtwRecorder, capture_identities, clock_snapshot, process_creation_time
+    from etw_capture import LightEtwRecorder, capture_identities, clock_snapshot, process_creation_time, trace_quality
+    from input_capture import RawMouseRecorder, merge_incident
 else:
     # -I excludes the script directory. Load only this sibling, not cwd/PYTHONPATH.
     _etw_spec = importlib.util.spec_from_file_location(
@@ -47,6 +48,13 @@ else:
     capture_identities = _etw_module.capture_identities
     clock_snapshot = _etw_module.clock_snapshot
     process_creation_time = _etw_module.process_creation_time
+    trace_quality = _etw_module.trace_quality
+    _input_spec = importlib.util.spec_from_file_location(
+        "input_capture", os.path.join(os.path.dirname(os.path.abspath(__file__)), "input_capture.py"))
+    _input_module = importlib.util.module_from_spec(_input_spec)
+    _input_spec.loader.exec_module(_input_module)
+    RawMouseRecorder = _input_module.RawMouseRecorder
+    merge_incident = _input_module.merge_incident
 
 def data_dir():
     """Resolve the per-user export root without creating or probing files."""
@@ -436,10 +444,13 @@ class StallDetector:
             if not self.bins or self.bins[-1]["index"] != index:
                 if len(self.bins) == self.bins.maxlen:
                     self.bins_floor = self.start + (self.bins[0]["index"] + 1) * self.BIN_SECONDS
-                self.bins.append({"index": index, "events": 0, "max_delivery_ms": None,
+                self.bins.append({"index": index, "events": 0, "move_events": 0,
+                                  "click_events": 0, "scroll_events": 0, "max_delivery_ms": None,
                                   "max_monitor_queue_ms": 0})
             bucket = self.bins[-1]
             bucket["events"] += 1
+            if event[0] in ("move", "click", "scroll"):
+                bucket[event[0] + "_events"] += 1
             bucket["max_monitor_queue_ms"] = max(bucket["max_monitor_queue_ms"], round((now - ts) * 1000, 1))
             if delivery_ms is not None:
                 bucket["max_delivery_ms"] = max(bucket["max_delivery_ms"] or 0, delivery_ms)
@@ -808,7 +819,7 @@ def save_stall_trace(event_utc, event_time, cutoff, etw, process_ids=(), sample_
     return report
 
 
-def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_future=None):
+def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_future=None, raw_input=None):
     cutoff = snapshot.get("capture_end_perf_counter_s")
     if detector is not None:
         detector.thread_ids["export"] = threading.get_native_id()
@@ -849,6 +860,28 @@ def save_stall(snapshot, performance=None, event_time=None, detector=None, etw_f
         except OSError as error:
             logging.exception("Could not export stall ETW trace")
             snapshot["etw"] = {"status": "snapshot_failed", "error": str(error)}
+    if raw_input is not None:
+        initial = snapshot.get("raw_input")
+        try:
+            current = raw_input.for_incident(event_time, end=cutoff)
+            if initial and initial.get("status") == "export_failed" and "bins" not in initial:
+                snapshot["raw_input"] = dict(current, export_error=initial["export_error"])
+            else:
+                snapshot["raw_input"] = merge_incident(initial, current) if initial else current
+        except (ValueError, RuntimeError) as error:
+            logging.exception("Could not export Raw Input history")
+            snapshot["raw_input"] = dict(initial or {}, status="export_failed", export_error=str(error))
+    trace = snapshot.get("etw", {})
+    if trace.get("file") and trace.get("profile") == "wait-stacks-v3":
+        signals = {e["kind"]: e["duration_ms"] for e in snapshot.get("evidence", [])}
+        spans = [(e["enqueue_perf_counter_s"] - signals[e["kind"]] / 1000,
+                  e["enqueue_perf_counter_s"]) for e in snapshot.get("event_timings", [])
+                 if e["kind"] in signals and e.get("enqueue_perf_counter_s") is not None]
+        start = min([event_time - max(signals.values(), default=0) / 1000] + [lo for lo, _ in spans])
+        end = max([event_time] + [hi for _, hi in spans])
+        snapshot["etw"]["quality"] = trace_quality(
+            os.path.join(export_dir("stalls"), trace["file"]), event_time, (event_time - start) * 1000,
+            snapshot.get("monitor", {}).get("thread_ids", {}).get("hook"), required_end_s=end)
     if "clock" in snapshot:
         try:
             anchor = snapshot.get("etw", {}).get("clock_anchor")
@@ -1335,7 +1368,7 @@ CSV_FORMAT_VERSION = 4
 #
 # Форматы CSV и сводки версионируются отдельно и точнее -- их читают
 # программы, а версию приложения читает человек.
-APP_VERSION = "3.1.1"
+APP_VERSION = "3.1.2"
 
 # Версия формата сводки. Поднимается, когда меняется состав или порядок
 # разделов, чтобы чужой разборщик не гадал, что перед ним.
@@ -1497,7 +1530,7 @@ TRANSLATIONS = {
         "stall_error": "Could not save or open snapshots (check LocalAppData)",
         "enable_etw": "ETW wait stacks with stalls (admin; system-wide)",
         "etw_off": "ETW off (select before stall recording)",
-        "etw_recording": "ETW: 64 MiB ring with wait stacks; adds overhead; .etl on stalls",
+        "etw_recording": "ETW: 128 MiB wait-stack ring; adds overhead; primary + identity .etl on stalls",
         "etw_error": "ETW failed: {} (JSON capture continues)",
         "overlay_style": "OVERLAY STYLING",
         "click_through": "Click-through mode",
@@ -1594,7 +1627,7 @@ TRANSLATIONS = {
         "stall_error": "Ошибка записи или открытия снимков (проверьте LocalAppData)",
         "enable_etw": "ETW со стеками ожидания (админ; вся система)",
         "etw_off": "ETW выключена (выберите до записи задержек)",
-        "etw_recording": "ETW: кольцо 64 МиБ со стеками; доп. нагрузка; .etl при задержках",
+        "etw_recording": "ETW: кольцо 128 МиБ со стеками; доп. нагрузка; основной и identity .etl",
         "etw_error": "Ошибка ETW: {} (запись JSON продолжается)",
         "overlay_style": "СТИЛИЗАЦИЯ OVERLAY",
         "click_through": "Click-through (сквозь окно)",
@@ -2724,6 +2757,9 @@ class MainControlPanel:
         self.enable_etw = tk.BooleanVar(value=False)
         self.etw_status = tk.StringVar()
         self.stall_etw = None
+        self.stall_raw_input = None
+        self.stall_raw_error = None
+        self.stall_pending_trace = None
         self.stall_trace_writer = None
         self.stall_threshold = tk.StringVar(value="100")
         self.stall_status = tk.StringVar()
@@ -3274,6 +3310,7 @@ class MainControlPanel:
                 if self.stalls and not self.input_notice:
                     self.flush_stall(item[-1])
                     self.stalls.observe(item, delivery_ms, time.perf_counter(), self.dropped_events, metadata, count)
+                    self.request_stall_trace()
                 etype = item[0]
                 self.total_events += 1
                 if self.session_started is not None:
@@ -3351,7 +3388,23 @@ class MainControlPanel:
                 self.flush_stall(now)
             self.collect_stall_writes()
 
+    def request_stall_trace(self):
+        if (self.stall_trace_writer is None or self.stall_pending_trace is not None
+                or not self.stalls.incident):
+            return
+        at = self.stalls.incident[0]
+        utc = (self.stalls.utc_start + timedelta(seconds=at - self.stalls.start)).isoformat()
+        samples = self.stall_performance.for_incident(at, end=time.perf_counter()).get("samples", [])
+        nearby = [s for s in samples if -3000 <= s["offset_from_stall_ms"] <= 1000]
+        process_ids = [os.getpid()]
+        for sample in sorted(nearby, key=lambda s: abs(s["offset_from_stall_ms"])):
+            process_ids.extend(sample.get("top_pids", {}).get("cpu_percent", []))
+        self.stall_pending_trace = self.stall_trace_writer.submit(
+            save_stall_trace, utc, at, None, self.stall_etw, list(dict.fromkeys(process_ids))[:6],
+            [s["offset_from_stall_ms"] for s in nearby])
+
     def flush_stall(self, now, *, force=False):
+        self.request_stall_trace()
         snapshot = self.stalls.finish(now, force=force)
         if snapshot:
             snapshot["app_version"] = APP_VERSION
@@ -3362,18 +3415,16 @@ class MainControlPanel:
             cutoff = snapshot.get("capture_end_perf_counter_s")
             snapshot["performance"] = self.stall_performance.for_incident(
                 event_time, end=time.perf_counter() if cutoff is None else cutoff)
-            samples = snapshot["performance"].get("samples", [])
-            nearby = [s for s in samples if -3000 <= s["offset_from_stall_ms"] <= 1000]
-            process_ids = [os.getpid()]
-            for sample in sorted(nearby, key=lambda s: abs(s["offset_from_stall_ms"])):
-                process_ids.extend(sample.get("top_pids", {}).get("cpu_percent", []))
-            process_ids = list(dict.fromkeys(process_ids))[:6]
-            trace = (self.stall_trace_writer.submit(save_stall_trace, snapshot["event_utc"],
-                event_time, cutoff, self.stall_etw, process_ids,
-                [s["offset_from_stall_ms"] for s in nearby])
-                     if self.stall_trace_writer is not None else None)
+            if self.stall_raw_input is not None:
+                try:
+                    snapshot["raw_input"] = self.stall_raw_input.for_incident(
+                        event_time, end=time.perf_counter() if cutoff is None else cutoff)
+                except (ValueError, RuntimeError) as error:
+                    logging.exception("Could not freeze Raw Input history")
+                    snapshot["raw_input"] = {"status": "export_failed", "export_error": str(error)}
+            trace, self.stall_pending_trace = self.stall_pending_trace, None
             future = self.stall_writer.submit(save_stall, snapshot, self.stall_performance,
-                                              event_time, self.stalls, trace)
+                                              event_time, self.stalls, trace, self.stall_raw_input)
             self.stall_writes.append((future, duration))
 
     def collect_stall_writes(self):
@@ -3399,6 +3450,14 @@ class MainControlPanel:
         else:
             self.etw_status.set(self.tr()["etw_recording" if self.stall_etw is not None
                                          and self.stall_etw.handle.value else "etw_off"])
+        if self.stall_raw_input is not None:
+            raw = self.stall_raw_input.report(include_bins=False)
+            status = str(raw.get("status", "unknown"))
+            if raw.get("errors"):
+                status += ": " + str(raw["errors"][-1])
+            if self.stall_raw_error:
+                status += ": " + self.stall_raw_error
+            self.etw_status.set(self.etw_status.get() + " | Raw Input: " + status)
 
     def open_stall_folder(self):
         try:
@@ -4067,6 +4126,7 @@ class MainControlPanel:
         if self.input_notice:
             self.stalls.reset_coverage(now, self.input_notice, unavailable=True)
         self.stalls.session_context = context
+        self.stall_pending_trace = None
         self.ui_loop_due = None
         self.stalls.count = self.stall_incidents
         self.stalls.quiet_until = max(now, self.stall_quiet_until)
@@ -4078,9 +4138,19 @@ class MainControlPanel:
         if self.stall_etw is not None and self.enable_etw.get():
             self.stall_etw.start()
             self.stall_trace_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stall-etw")
-        self.refresh_etw_status()
         self.stall_performance = PerformanceSampler(self.stalls.thread_ids)
         self.stall_performance.start()
+        self.stall_raw_error = None
+        try:
+            if self.stall_raw_input is not None:
+                self.stall_raw_input.stop()
+                self.stall_raw_input = None
+            self.stall_raw_input = RawMouseRecorder()
+            self.stall_raw_input.start()
+        except RuntimeError as error:
+            logging.exception("Raw Input capture unavailable; other diagnostics continue")
+            self.stall_raw_error = str(error)
+        self.refresh_etw_status()
         self.next_coverage_check = now
         self.refresh_coverage(now)
         self.stall_status.set(self.tr()["stall_watching"].format(self.stalls.threshold_ms))
@@ -4094,6 +4164,14 @@ class MainControlPanel:
         self.stalls = None
         self.stall_performance.stop()
         self.stall_writer.shutdown(wait=True)
+        if self.stall_raw_input is not None:
+            try:
+                self.stall_raw_input.stop()
+            except RuntimeError as error:
+                logging.exception("Raw Input shutdown failed; continuing ETW cleanup")
+                self.stall_raw_error = str(error)
+            else:
+                self.stall_raw_input = None
         if self.stall_trace_writer is not None:
             self.stall_trace_writer.shutdown(wait=True)
             self.stall_trace_writer = None

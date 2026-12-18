@@ -62,6 +62,50 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("rundown: failed", result.stdout)
         self.assertIn("ETW error:", result.stdout)
 
+    def test_quality_bounds_and_identity_companion_are_visible_and_validated(self):
+        self.data["etw"] = {"identity_trace": {"file": "<identity>.etl"},
+            "quality": {"status": "scanned", "incident_bounds": "insufficient",
+                "cpus_with_incident_bounds": 6, "processor_count": 18,
+                "per_cpu": [{"cpu": 9, "first_switch_offset_ms": 41.823,
+                             "last_switch_offset_ms": 1409.667, "bounds_cover_incident": False}]}}
+        report = viewer.render(self.read(), self.path.name)
+        self.assertIn("Retained scheduling history", report)
+        self.assertIn("insufficient", report)
+        self.assertIn("&lt;identity&gt;.etl", report)
+        self.assertIn("41.8", report)
+        self.data["etw"]["quality"]["per_cpu"] = [5]
+        with self.assertRaisesRegex(ValueError, "per_cpu"):
+            self.read()
+        self.data["etw"] = {}
+        self.data["raw_input"] = {"bins": [5]}
+        with self.assertRaisesRegex(ValueError, "bins"):
+            self.read()
+
+    def test_raw_only_diagnostics_show_receipts_gaps_and_escape_device_errors(self):
+        self.data["raw_input"] = {
+            "status": "recording", "native_thread_id": 99,
+            "limitations": ["Shared <GIL>"],
+            "errors": [{"phase": "read", "operation": "<GetRawInputData>", "winerror": 5}],
+            "devices": [{"device_id": "<mouse>", "transport": "unknown", "sample_rate_hz": 125}],
+            "merge": {"coverage_complete": False,
+                      "gaps": [{"start_offset_ms": -200, "end_offset_ms": -50}]},
+            "bins": [{"offset_ms": -100, "packets": 4, "movement_packets": 3,
+                      "coverage": "complete", "source": "initial", "message_age_max_ms": 8,
+                      "devices": {"<mouse>": {"packets": 4, "movement_packets": 3}}}]}
+        report = viewer.render(self.read(), self.path.name)
+        for expected in ("Independent Raw Input receipts", "Missing coverage start", "4/3/",
+                         "&lt;mouse&gt;", "&lt;GetRawInputData&gt;", "Shared &lt;GIL&gt;",
+                         "not hardware timestamps", "complete / initial"):
+            self.assertIn(expected, report)
+        self.assertNotIn("<mouse>", report)
+        self.data["raw_input"]["bins"][0]["devices"] = {"mouse": []}
+        with self.assertRaisesRegex(ValueError, "devices"):
+            self.read()
+        self.data["raw_input"]["bins"] = []
+        self.data["raw_input"]["merge"] = []
+        with self.assertRaisesRegex(ValueError, "merge"):
+            self.read()
+
     def test_triage_uses_covering_interval_not_highest_nearby_value(self):
         self.data["performance"] = {"status": "available", "samples": [
             {"offset_from_stall_ms": -20, "interval_ms": 1000, "system": {"cpu_percent": 100}},

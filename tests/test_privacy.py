@@ -1,6 +1,7 @@
 """Windows privacy regressions. No window, tray, hardware query or input hook."""
 from contextlib import ExitStack, chdir
 from pathlib import Path
+import gc
 import json
 import os
 import tempfile
@@ -43,6 +44,10 @@ class PrivacyTests(unittest.TestCase):
                           (app.MainControlPanel, "process_queue_loop")):
             stack.enter_context(patch.object(obj, name))
         stack.enter_context(patch.object(app.mouse, "Listener"))
+        raw_evidence = app.RawMouseRecorder()
+        raw = stack.enter_context(patch.object(app, "RawMouseRecorder")).return_value
+        raw.for_incident.side_effect = raw_evidence.for_incident
+        raw.report.side_effect = raw_evidence.report
         stack.enter_context(patch.object(app, "capture_identities",
             side_effect=lambda ids: {"status": "available", "processes": [], "selected_pids": list(ids)}))
         tracker = stack.enter_context(patch.object(app, "FloatingTracker")).return_value
@@ -56,6 +61,12 @@ class PrivacyTests(unittest.TestCase):
         self.panel.log_status = Mock()
         self.panel.heatmap.screen_w = self.panel.heatmap.screen_h = 40
         self.panel.heatmap.screen_left = self.panel.heatmap.screen_top = 0
+
+    def tearDown(self):
+        self.panel.stop_session()
+        self.panel = None
+        self.doCleanups()
+        gc.collect()
 
     def test_default_start_stop_and_exit_leave_no_records(self):
         with patch.object(app, "LightEtwRecorder") as recorder:
@@ -313,6 +324,47 @@ class PrivacyTests(unittest.TestCase):
         self.assertFalse(list(self.local.rglob("*.etl")))
         self.assertEqual(p.stalls_saved, 1)
 
+    def test_raw_start_failure_preserves_json_and_etw_cleanup(self):
+        self._raw_failure_session("start")
+
+    def test_raw_stop_failure_preserves_json_and_etw_cleanup(self):
+        self._raw_failure_session("stop")
+
+    def _raw_failure_session(self, phase):
+        p = self.panel
+        p.enable_stalls.set(True)
+        p.enable_etw.set(True)
+        raw = app.RawMouseRecorder.return_value
+        getattr(raw, phase).side_effect = RuntimeError("raw_" + phase + "_failed")
+        with patch.object(app, "LightEtwRecorder") as recorder, \
+                patch.object(app, "PerformanceSampler") as sampler, \
+                patch.object(app.threading, "Thread", Thread), \
+                patch.object(app, "foreground_input_notice", return_value=None), \
+                patch.object(app.win32api, "GetTickCount", return_value=200):
+            etw = recorder.return_value
+            etw.error = None
+            etw.handle.value = 123
+            etw.snapshot.return_value = {"status": "snapshot_failed", "error": "test"}
+            sampler.return_value.for_incident.return_value = {"status": "warming_up", "samples": []}
+            p.toggle_tracker()
+            if phase == "start":
+                self.assertIn("raw_start_failed", p.etw_status.get())
+            writer, trace_writer = p.stall_writer, p.stall_trace_writer
+            callbacks = app.mouse.Listener.call_args.kwargs
+            callbacks["win32_event_filter"](0, SimpleNamespace(time=80))
+            callbacks["on_scroll"](0, 0, 0, 1, False)
+            p.stop_session()
+            etw.stop.assert_called_once()
+            self.assertTrue(writer._shutdown)
+            self.assertTrue(trace_writer._shutdown)
+        self.assertEqual(p.stalls_saved, 1)
+        record = json.loads(next(self.local.rglob("*.json")).read_text(encoding="utf-8"))
+        self.assertIn("raw_input", record)
+        if phase == "stop":
+            self.assertIs(p.stall_raw_input, raw, "Retain failed cleanup ownership for retry")
+            self.assertIn("raw_stop_failed", p.etw_status.get())
+            raw.stop.side_effect = None
+
     def test_etw_flush_does_not_wait_for_json_post_window(self):
         p = self.panel
         p.enable_stalls.set(True)
@@ -341,6 +393,8 @@ class PrivacyTests(unittest.TestCase):
                 callbacks["win32_event_filter"](0, SimpleNamespace(time=80))
                 callbacks["on_scroll"](0, 0, 0, 1, False)
                 p.process_events()
+                self.assertTrue(trace_saved.wait(5), "ETW waited for incident grouping")
+                self.assertEqual(len(p.stall_writes), 0, "JSON should still await incident grouping")
                 p.flush_stall(app.time.perf_counter() + .3)
                 self.assertTrue(trace_saved.wait(5), "ETW waited behind the JSON post-window")
                 self.assertFalse(p.stall_writes[0][0].done())
@@ -579,6 +633,67 @@ class PerformanceTests(unittest.TestCase):
 
 
 class StallDetectionTests(unittest.TestCase):
+    def test_raw_export_failure_keeps_frozen_history_and_other_evidence(self):
+        snapshot = {"event_utc": "2026-01-01T00:00:00+00:00", "evidence": [{"kind": "test"}],
+                    "raw_input": {"bins": [{"packets": 5}]}}
+        recorder = Mock()
+        recorder.for_incident.side_effect = RuntimeError("export interrupted")
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder):
+            saved = json.loads(Path(app.save_stall(snapshot, event_time=100, raw_input=recorder))
+                               .read_text(encoding="utf-8"))
+        self.assertEqual(saved["evidence"], [{"kind": "test"}])
+        self.assertEqual(saved["raw_input"]["status"], "export_failed")
+        self.assertEqual(saved["raw_input"]["bins"], [{"packets": 5}])
+        self.assertEqual(saved["raw_input"]["export_error"], "export interrupted")
+
+    def test_failed_raw_freeze_preserves_valid_later_history_and_error(self):
+        snapshot = {"event_utc": "2026-01-01T00:00:00+00:00",
+                    "raw_input": {"status": "export_failed", "export_error": "freeze interrupted"}}
+        recorder = Mock()
+        recorder.for_incident.return_value = {"status": "recording", "bins": [{"packets": 7}]}
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "merge_incident") as merge:
+            saved = json.loads(Path(app.save_stall(snapshot, event_time=100, raw_input=recorder))
+                               .read_text(encoding="utf-8"))
+        merge.assert_not_called()
+        self.assertEqual(saved["raw_input"]["bins"], [{"packets": 7}])
+        self.assertEqual(saved["raw_input"]["export_error"], "freeze interrupted")
+
+    def test_export_merges_frozen_raw_history_and_keeps_collector_running(self):
+        initial = {"frozen": "prehistory"}
+        current = {"fresh": "posthistory"}
+        snapshot = {"event_utc": "2026-01-01T00:00:00+00:00", "raw_input": initial,
+                    "capture_end_perf_counter_s": 105}
+        recorder = Mock()
+        recorder.for_incident.return_value = current
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "merge_incident", return_value={"merged": True}) as merge:
+            saved = json.loads(Path(app.save_stall(snapshot, event_time=100, raw_input=recorder))
+                               .read_text(encoding="utf-8"))
+        recorder.for_incident.assert_called_once_with(100, end=105)
+        recorder.stop.assert_not_called()
+        merge.assert_called_once_with(initial, current)
+        self.assertEqual(saved["raw_input"], {"merged": True})
+
+    def test_quality_interval_includes_original_trigger_and_later_grouped_evidence(self):
+        snapshot = {"event_utc": "2026-01-01T00:00:00+00:00",
+            "evidence": [{"kind": "motion_gap_with_catch_up", "duration_ms": 200},
+                         {"kind": "delayed_windows_input", "duration_ms": 150}],
+            "event_timings": [{"kind": "delayed_windows_input", "enqueue_perf_counter_s": 100.2}],
+            "monitor": {"thread_ids": {"hook": 7}}}
+        future = Mock()
+        future.result.return_value = {"status": "saved", "file": "stall.etl", "profile": "wait-stacks-v3"}
+        with tempfile.TemporaryDirectory() as folder, patch.object(app, "export_dir", return_value=folder), \
+                patch.object(app, "trace_quality", return_value={"incident_bounds": "insufficient"}) as quality:
+            saved = json.loads(Path(app.save_stall(snapshot, event_time=100, etw_future=future))
+                               .read_text(encoding="utf-8"))
+        args, kwargs = quality.call_args
+        self.assertEqual(args[:2], (os.path.join(folder, "stall.etl"), 100))
+        self.assertAlmostEqual(args[2], 200)
+        self.assertEqual(args[3], 7)
+        self.assertEqual(kwargs["required_end_s"], 100.2)
+        self.assertEqual(saved["etw"]["quality"]["incident_bounds"], "insufficient")
+
     def test_callback_cpu_stays_paired_with_the_maximum_wall_callback(self):
         detector = app.StallDetector(100, 0)
         detector.heartbeat(0, 0, 1, 0, None, None, True, cpu_ms=0)

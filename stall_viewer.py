@@ -70,9 +70,30 @@ def load(path):
         rows(s, "monitor_threads")
         if not isinstance(s.get("system", {}).get("per_core_cpu_percent", {}), dict):
             raise ValueError("per_core_cpu_percent must be an object")
-    for key in ("clock", "capture_window", "monitor", "session_context", "etw"):
+    for key in ("clock", "capture_window", "monitor", "session_context", "etw", "raw_input"):
         if not isinstance(data.get(key, {}), dict):
             raise ValueError(f"{key} must be an object")
+    trace = data.get("etw", {})
+    for key in ("quality", "identity_trace"):
+        if not isinstance(trace.get(key, {}), dict):
+            raise ValueError(f"{key} must be an object")
+    rows(trace.get("quality", {}), "per_cpu")
+    raw_input = data.get("raw_input", {})
+    rows(raw_input, "devices")
+    rows(raw_input, "errors")
+    if not isinstance(raw_input.get("limitations", []), list) or any(
+            not isinstance(item, str) for item in raw_input.get("limitations", [])):
+        raise ValueError("Raw Input limitations must be strings")
+    merge = raw_input.get("merge", {})
+    if not isinstance(merge, dict):
+        raise ValueError("Raw Input merge must be an object")
+    rows(merge, "gaps")
+    for row in rows(raw_input, "bins"):
+        if number(row.get("offset_ms")) is None:
+            raise ValueError("Invalid Raw Input bin offset")
+        devices = row.get("devices", {})
+        if not isinstance(devices, dict) or any(not isinstance(value, dict) for value in devices.values()):
+            raise ValueError("Raw Input bin devices must contain objects")
     identities = data.get("etw", {}).get("identities", {})
     if not isinstance(identities, dict):
         raise ValueError("identities must be an object")
@@ -321,9 +342,59 @@ def table(headers, records):
             "</tbody></table></div>")
 
 
+def raw_input_section(raw):
+    if not raw:
+        return ""
+    merge = raw.get("merge", {})
+    blocks = ["<h3>Independent Raw Input receipts</h3>", table(["Raw Input detail", "Recorded value"], [
+        ["Status / native thread ID", text(raw.get("status", "unknown")) + " / " +
+         fmt(raw.get("native_thread_id"), digits=0)],
+        ["Export error", text(raw.get("export_error", "none"))],
+        ["Cleanup confirmed / capture may be active", text(raw.get("cleanup_confirmed", "unknown")) +
+         " / " + text(raw.get("capture_may_be_active", "unknown"))],
+        ["Pre-window truncated / post-window incomplete", text(raw.get("pre_window_truncated", "unknown")) +
+         " / " + text(raw.get("post_window_incomplete", "unknown"))],
+        ["Capacity / device-limit dropped packets", fmt(raw.get("capacity_dropped_packets"), digits=0) +
+         " / " + fmt(raw.get("device_limit_dropped_packets"), digits=0)],
+        ["Merged bin coverage complete", text(merge.get("coverage_complete", "not recorded"))],
+        ["Current snapshot available start / end (perf seconds)", fmt(raw.get("available_start"), digits=6) +
+         " / " + fmt(raw.get("available_end"), digits=6)],
+    ])]
+    blocks.append("<p>Independent user-mode receipt stream, not hardware timestamps or exact hook-event pairing. "
+                  "Both Python threads share the GIL. Missing packets or matching gaps do not prove a "
+                  "hardware fault. Device sample rates are declared metadata, not measured polling rates. "
+                  "Per-bin device detail retains only the busiest devices; aggregate packet counts remain exact. "
+                  "Merged bins retain their own coverage and source; top-level retention describes the current snapshot.</p>")
+    blocks.extend("<p>" + escape(item) + "</p>" for item in raw.get("limitations", []))
+    if raw.get("errors"):
+        blocks.append(table(["Phase", "Operation", "Windows error"], [
+            [text(e.get("phase")), text(e.get("operation")), text(e.get("winerror"))]
+            for e in raw["errors"]]))
+    blocks.append(table(["Device pseudonym", "Transport", "Buttons", "Declared sample rate (Hz)"], [
+        [text(device.get("device_id")), text(device.get("transport")),
+         fmt(device.get("button_count"), digits=0), fmt(device.get("sample_rate_hz"), digits=0)]
+        for device in raw.get("devices", [])]))
+    if merge.get("gaps"):
+        blocks.append(table(["Missing coverage start (ms)", "End (ms)"], [
+            [fmt(gap.get("start_offset_ms")), fmt(gap.get("end_offset_ms"))] for gap in merge["gaps"]]))
+    bins = raw.get("bins", [])
+    blocks.append("<details><summary>Raw Input receipt timeline and device counts</summary>" +
+        table(["Offset (ms)", "Packets", "Movement", "Buttons", "Wheel", "Message age max (ms)",
+               "Coverage / source", "Per-device packet/movement/button/wheel counts", "Omitted device packets"], [
+            [fmt(row.get("offset_ms")), *[fmt(row.get(key), digits=0) for key in
+             ("packets", "movement_packets", "button_packets", "wheel_packets")],
+             fmt(row.get("message_age_max_ms")), text(row.get("coverage", "unknown")) + " / " +
+             text(row.get("source", "snapshot")),
+             "; ".join(text(device) + ": " + "/".join(fmt(counts.get(key), digits=0) for key in
+                       ("packets", "movement_packets", "button_packets", "wheel_packets"))
+                       for device, counts in row.get("devices", {}).items()) or "none",
+             fmt(row.get("omitted_device_packets", 0), digits=0)] for row in bins]) + "</details>")
+    return "".join(blocks)
+
+
 def diagnostics_section(d):
     context, monitor, clock = (d.get(key, {}) for key in ("session_context", "monitor", "clock"))
-    if not any((context, monitor, clock, d.get("event_timings"), d.get("etw"))):
+    if not any((context, monitor, clock, d.get("event_timings"), d.get("etw"), d.get("raw_input"))):
         return "<p>No extended capture or monitor diagnostics were recorded.</p>"
     settings = context.get("settings", {})
     blocks = [table(["Session detail", "Recorded value"], [
@@ -341,6 +412,7 @@ def diagnostics_section(d):
             fmt(clock.get("perf_counter_anchor_s"), digits=6)],
         ["Clock anchor uncertainty", fmt(clock.get("anchor_uncertainty_ms"), " ms", digits=4)],
     ])]
+    blocks.append(raw_input_section(d.get("raw_input", {})))
     anchor = clock.get("capture_anchor", {})
     if anchor:
         blocks.append(table(["Capture clock detail", "Recorded value"], [
@@ -361,6 +433,7 @@ def diagnostics_section(d):
         blocks.append(table(["Trace detail", "Recorded value"], [
             ["Status / error", text(trace.get("status", "unknown")) + " / " + text(trace.get("error") or "none")],
             ["Companion ETL (same folder)", text(trace.get("file", "not saved"))],
+            ["Separate identity ETL (same folder)", text(trace.get("identity_trace", {}).get("file", "not recorded"))],
             ["Profile / clock", text(trace.get("profile", "n/a")) + " / " + text(trace.get("clock", "n/a"))],
             ["Wait stacks enabled / events", text(trace.get("stack_walks_enabled", "not recorded")) +
                 " / " + text(trace.get("stack_walk_events", "not recorded"))],
@@ -374,6 +447,22 @@ def diagnostics_section(d):
             ["Events / log buffers lost (session totals)", fmt(trace.get("events_lost"), digits=0) + " / " +
                 fmt(trace.get("log_buffers_lost"), digits=0)],
         ]))
+        quality = trace.get("quality", {})
+        if quality:
+            blocks.append("<h3>Retained scheduling history</h3>" + table(["Quality detail", "Recorded value"], [
+                ["Scan / error", text(quality.get("status", "unknown")) + " / " + text(quality.get("error") or "none")],
+                ["Incident interval bounds", text(quality.get("incident_bounds", "unknown"))],
+                ["CPUs with incident bounds / header CPUs", fmt(quality.get("cpus_with_incident_bounds"), digits=0) +
+                 " / " + fmt(quality.get("processor_count"), digits=0)],
+                ["Required start / end offsets", fmt(quality.get("required_start_offset_ms"), " ms") +
+                 " / " + fmt(quality.get("required_end_offset_ms"), " ms")],
+                ["Offline scan overhead", fmt(quality.get("scan_duration_ms"), " ms")]]))
+            blocks.append("<p>" + escape(text(quality.get("limitation", ""))) + "</p>")
+            blocks.append("<details><summary>Per-CPU retained event bounds</summary>" +
+                table(["CPU", "First switch (ms)", "Last switch (ms)", "Switches", "Bounds cover interval"], [
+                    [fmt(r.get("cpu"), digits=0), fmt(r.get("first_switch_offset_ms")),
+                     fmt(r.get("last_switch_offset_ms")), fmt(r.get("switch_events"), digits=0),
+                     text(r.get("bounds_cover_incident"))] for r in quality.get("per_cpu", [])]) + "</details>")
         clock_label = ("fresh pre-flush UTC/QPC anchor" if anchor.get("source") == "etw_preflush"
                        else "UTC/QPC anchor (see recorded source)")
         blocks.append("<p>Open the companion ETL in Windows Performance Analyzer. Align raw QPC "
@@ -385,6 +474,8 @@ def diagnostics_section(d):
                       "Older light-scheduling-v1 captures have no wait stacks or per-snapshot rundown. "
                       "The ring overwrites old events: zero reported loss does not guarantee the "
                       "trigger survived, a complete pre/post window, or complete process/image identity. "
+                      "In wait-stacks-v3 the primary flush precedes rundown; the separate identity ETL "
+                      "can help module resolution but is later evidence, not recovered incident history. "
                       "Stop/coverage boundaries do not trim the ETL.</p>")
         identities = trace.get("identities", {})
         if identities:
@@ -538,8 +629,10 @@ def render(d, source):
         investigation=table(["Possible cause / lead", "Evidence and limits", "Next investigation steps"], investigation(d)),
         diagnostics=diagnostics_section(d),
         chart=timeline(d),
-        bins=table(["Bin start (ms)", "Events", "Windows delivery (ms)", "Monitor queue (ms)"],
-                   [[fmt(b["offset_ms"]), fmt(b.get("events"), digits=0), fmt(b.get("max_delivery_ms")),
+        bins=table(["Bin start (ms)", "All events", "Moves", "Clicks", "Scrolls",
+                    "Windows delivery (ms)", "Monitor queue (ms)"],
+                   [[fmt(b["offset_ms"]), *[fmt(b.get(k), digits=0) for k in
+                     ("events", "move_events", "click_events", "scroll_events")], fmt(b.get("max_delivery_ms")),
                      fmt(b.get("max_monitor_queue_ms"))] for b in bins]),
         resources=resource_section(d))
 
@@ -578,6 +671,15 @@ def main():
                       "| lost events:", fmt(trace.get("events_lost"), digits=0))
                 if trace.get("error"):
                     print("ETW error:", text(trace["error"]))
+                if quality := trace.get("quality"):
+                    print("ETW incident history:", text(quality.get("incident_bounds", "unknown")),
+                          "| scan:", text(quality.get("status", "unknown")),
+                          "| covering CPUs:", fmt(quality.get("cpus_with_incident_bounds"), digits=0),
+                          "/", fmt(quality.get("processor_count"), digits=0))
+            if raw := d.get("raw_input"):
+                print("Raw Input:", text(raw.get("status", "unknown")),
+                      "| coverage complete:", text(raw.get("merge", {}).get("coverage_complete", "unknown")),
+                      "| errors:", len(raw.get("errors", [])))
             print("\nInvestigation ideas (heuristic leads, not confirmed root causes):")
             for idea, evidence, steps in investigation(d):
                 print(f"\n{idea}\n  Evidence and limits: {evidence}\n  Next steps: {steps}")

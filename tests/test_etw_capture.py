@@ -98,6 +98,67 @@ class IdentityTests(unittest.TestCase):
             json.dumps(report, allow_nan=False)
 
 
+class QualityTests(unittest.TestCase):
+    def setUp(self):
+        self.log = None
+        self.enterContext(patch.object(etw, "clock_snapshot", return_value={"qpc_frequency_hz": 1000}))
+        def opened(pointer):
+            self.log = pointer._obj
+            self.log.LogfileHeader.PerfFreq = 1000
+            self.log.LogfileHeader.ReservedFlags = 1
+            self.log.LogfileHeader.NumberOfProcessors = 2
+            return 42
+        self.enterContext(patch.object(etw._advapi, "OpenTraceW", side_effect=opened))
+        self.closed = self.enterContext(patch.object(etw._advapi, "CloseTrace", return_value=0))
+        self.process = self.enterContext(patch.object(etw._advapi, "ProcessTrace", return_value=0))
+
+    def emit(self, cpu, at, opcode=36):
+        event = etw.EventRecord()
+        event.EventHeader.ProviderId = etw.THREAD_GUID
+        event.EventHeader.TimeStamp = at
+        event.EventHeader.EventDescriptor.Opcode = opcode
+        event.BufferContext[0] = cpu
+        tid = etw.wintypes.ULONG(7)
+        event.UserDataLength = 4
+        event.UserData = ctypes.addressof(tid)
+        self.log.EventRecordCallback(ctypes.pointer(event))
+
+    def test_per_cpu_bounds_detect_missing_history_and_grouped_end(self):
+        def consume(*args):
+            for cpu, at in [(0, 9800), (0, 10100), (1, 9990), (1, 10200)]:
+                self.emit(cpu, at)
+            self.emit(0, 9950, 50)
+            return 0
+        self.process.side_effect = consume
+        result = etw.trace_quality("captured.etl", 10, 100, 7, required_end_s=10.15)
+        self.assertEqual(result["incident_bounds"], "insufficient")
+        self.assertEqual(result["cpus_with_incident_bounds"], 0)
+        self.assertEqual(result["hook_thread"]["ready_events_before_trigger"], 1)
+        self.assertEqual(result["required_end_offset_ms"], 150)
+        self.closed.assert_called_once()
+
+    def test_cancelled_and_failed_reads_do_not_claim_coverage(self):
+        self.process.return_value = 1223
+        result = etw.trace_quality("captured.etl", 10, 100)
+        self.assertEqual(result["status"], "partial_scan")
+        self.assertEqual(result["incident_bounds"], "unknown_partial_scan")
+        self.process.return_value = 5
+        self.assertEqual(etw.trace_quality("captured.etl", 10, 100)["status"], "unavailable")
+        self.assertEqual(self.closed.call_count, 2)
+
+    def test_non_qpc_trace_is_rejected_before_comparing_timestamps(self):
+        def opened(pointer):
+            pointer._obj.LogfileHeader.PerfFreq = 1000
+            pointer._obj.LogfileHeader.ReservedFlags = 2
+            return 42
+        with patch.object(etw._advapi, "OpenTraceW", side_effect=opened):
+            result = etw.trace_quality("captured.etl", 10, 100)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("not QPC", result["error"])
+        self.process.assert_not_called()
+        self.closed.assert_called_once()
+
+
 class EtwTests(unittest.TestCase):
     def setUp(self):
         self.privilege = self.enterContext(patch.object(
@@ -126,7 +187,7 @@ class EtwTests(unittest.TestCase):
         with patch.object(etw._kernel, "GetProcessTimes", side_effect=times):
             self.assertEqual(etw.process_creation_time(99), created)
 
-    def test_stack_configuration_and_session_scoped_rundown_precede_flush(self):
+    def test_primary_flush_precedes_session_rundown_and_identity_companion(self):
         operations = []
 
         def stacks(handle, info_class, data, size):
@@ -159,14 +220,55 @@ class EtwTests(unittest.TestCase):
             def flush(handle, name, props, operation):
                 if operation == 3:
                     operations.append("flush")
-                    path.write_bytes(b"trace")
+                    p = props._obj
+                    Path(ctypes.wstring_at(ctypes.addressof(p) + p.LogFileNameOffset)).write_bytes(b"trace")
                 return 0
 
             self.control_api.side_effect = flush
             report = self.recorder.snapshot(str(path), 10)
-        self.assertEqual(operations, ["stacks", "rundown", "flush"])
+        self.assertEqual(operations, ["stacks", "flush", "rundown", "flush"])
         self.assertTrue(report["stack_walks_enabled"])
         self.assertEqual(report["rundown_status"], "requested")
+        self.assertEqual(report["identity_trace"]["file"], "incident.identity.etl")
+
+    def test_disk_guards_refuse_flush_without_overwriting_or_stopping_session(self):
+        self.recorder.start()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "existing.etl"
+            path.write_bytes(b"keep")
+            with self.assertLogs(level="ERROR"):
+                result = self.recorder.snapshot(str(path), 10)
+            self.assertEqual(result["status"], "snapshot_failed")
+            self.assertEqual(path.read_bytes(), b"keep")
+            self.control_api.assert_not_called()
+            path = Path(directory) / "new.etl"
+            for budget, free in [(etw.TRACE_BUDGET_BYTES, 10**12), (0, 0)]:
+                self.recorder.bytes_written = budget
+                with patch.object(etw.shutil, "disk_usage", return_value=MagicMock(free=free)), \
+                        self.assertLogs(level="ERROR"):
+                    result = self.recorder.snapshot(str(path), 10)
+                self.assertEqual(result["status"], "snapshot_failed")
+                self.assertFalse(path.exists())
+            self.assertEqual(self.recorder.handle.value, 123)
+
+    def test_identity_flush_failure_preserves_successful_primary(self):
+        self.recorder.start()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "incident.etl"
+            def flush(handle, name, props, operation):
+                if operation == 3:
+                    p = props._obj
+                    filename = ctypes.wstring_at(ctypes.addressof(p) + p.LogFileNameOffset)
+                    if filename.endswith(".identity.etl"):
+                        return 5
+                    Path(filename).write_bytes(b"primary")
+                return 0
+            self.control_api.side_effect = flush
+            with self.assertLogs(level="ERROR"):
+                result = self.recorder.snapshot(str(path), 10)
+            self.assertEqual(result["status"], "saved_with_warnings")
+            self.assertEqual(path.read_bytes(), b"primary")
+            self.assertEqual(result["file"], path.name)
 
     def test_stack_configuration_failure_releases_only_owned_session(self):
         self.stack_api.return_value = 87
@@ -226,8 +328,7 @@ class EtwTests(unittest.TestCase):
                 observed.append(operation)
                 if operation == 3:
                     filename = ctypes.wstring_at(ctypes.addressof(p) + p.LogFileNameOffset)
-                    self.assertEqual(filename, str(path))
-                    path.write_bytes(b"trace")
+                    Path(filename).write_bytes(b"trace")
                     p.EventsLost, p.LogBuffersLost = 7, 2
                     self.assertTrue(anchor.called, "Clock anchor must precede the flush")
                 return 0
@@ -236,7 +337,7 @@ class EtwTests(unittest.TestCase):
             with patch.object(etw, "clock_snapshot", return_value={"qpc_ticks": 123}) as anchor:
                 report = self.recorder.snapshot(str(path), 10, 15)
             self.assertEqual(report["clock_anchor"]["qpc_ticks"], 123)
-            self.assertEqual(observed, [3])
+            self.assertEqual(observed, [3, 3])
             self.assertEqual(report["status"], "saved")
             self.assertEqual(report["file"], path.name)
             self.assertEqual(report["events_lost"], 7)
@@ -246,7 +347,7 @@ class EtwTests(unittest.TestCase):
             self.assertNotIn(str(path.parent), str(report))
             self.assertEqual(self.recorder.handle.value, 123)
             self.recorder.stop()
-            self.assertEqual(observed, [3, 1])
+            self.assertEqual(observed, [3, 3, 1])
             self.assertEqual(self.recorder.handle.value, 0)
 
     def test_denied_or_busy_start_never_controls_someone_elses_session(self):
@@ -324,7 +425,7 @@ class NativeEtwTests(unittest.TestCase):
             self.assertEqual(first.read_bytes(), original)
             self.assertEqual(second.read_bytes(), second_original)
             traces = []
-            for path in (first, second):
+            for path in (first, first.with_suffix(".identity.etl"), second, second.with_suffix(".identity.etl")):
                 result = subprocess.run(
                     ["tracerpt.exe", str(path), "-o", str(root / "events.csv"), "-of", "CSV",
                      "-summary", str(root / "summary.txt"), "-y"],
@@ -346,17 +447,18 @@ class NativeEtwTests(unittest.TestCase):
                 self.assertTrue(has_event(
                     "{def2fe46-7bd6-4b80-bd94-f57fe20d0ce3}", "StackWalk", {"32"}),
                     "Native ETL did not contain stack walks")
-                for guid, friendly in (
+                for guid, friendly in (() if not path.name.endswith(".identity.etl") else (
                     ("{3d6fa8d0-fe05-11d0-9dda-00c04fd7ba7c}", "Process"),
                     ("{3d6fa8d1-fe05-11d0-9dda-00c04fd7ba7c}", "Thread"),
                     ("{2cb15d1d-5fc1-11d2-abe1-00a0c911f518}", "Image"),
-                ):
+                )):
                     self.assertTrue(has_event(guid, friendly, {"4"}),
                                     f"Native ETL did not contain {friendly} rundown")
                 self.assertTrue(has_event(
                     "{90cbdc39-4a3e-11d1-84f4-0000f80464e3}", "FileIo", {"0", "32", "36"}),
                     "Native ETL did not contain disk filename mappings")
-                traces.append(switches)
+                if not path.name.endswith(".identity.etl"):
+                    traces.append(switches)
             self.assertTrue(traces[0] & traces[1], "Second snapshot lost the preceding ring history")
 
 

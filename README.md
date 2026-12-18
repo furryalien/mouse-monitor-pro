@@ -1,4 +1,4 @@
-# Mouse Monitor Pro v3.1.1
+# Mouse Monitor Pro v3.1.2
 
 A high-performance hardware monitoring utility for mouse diagnostics, performance tracking, and hardware fault detection. This tool provides real-time overlays for polling rate, acceleration, and physical button health.
 
@@ -144,7 +144,7 @@ the app explicitly as administrator; the usual `run_as_user.ps1` launcher delibe
 runs it unelevated. Failure to acquire ETW permissions or an available system-logger
 slot is shown in the panel and in each incident's `etw` object; JSON sampling continues.
 
-The `wait-stacks-v2` profile uses a **64 MiB circular memory ring** (1024 ×
+The `wait-stacks-v3` profile uses a **128 MiB circular memory ring** (2048 ×
 64 KiB buffers, subject to Windows' buffer adjustments), with no continuous disk
 logging, polling consumer or sampled CPU profiling:
 
@@ -156,16 +156,17 @@ logging, polling consumer or sampled CPU profiling:
 - DPC and ISR events expose interrupt/driver execution that one-second averages miss.
 - Disk I/O initiation/completion, disk filename mappings and hard faults help
   correlate storage/paging waits and identify the affected file.
-- Immediately before each snapshot, a session-scoped system-provider capture-state
-  request refreshes process/thread/image/file rundown, including existing processes
-  and modules whose startup events have aged out of the ring. This also supplies
-  module addresses needed for stack symbolication.
+- The primary ring is flushed **before** a session-scoped capture-state request.
+  The subsequent rundown is saved separately as `stall_<UTC>.identity.etl` for
+  process/thread/image/file identity and module resolution. A failed identity
+  capture does not discard the primary ETL.
 
 This supersedes `light-scheduling-v1`: a captured 1.422-second delivery stall had
 long waits rather than long runnable delays, but no stacks to identify the wait,
 and an unidentifiable slow disk read. **Stack walks add overhead and shorten the
-history retained in the same 64 MiB ring.** Rundown also consumes ring space and
-adds snapshot latency. Use this opt-in profile when investigating a repro, rather
+history retained in a bounded ring.** The earlier v2 rundown-before-flush sequence
+could overwrite incident history before saving it. V3 saves first and doubles the
+ring, but does not guarantee a particular retained duration. Use this opt-in profile when investigating a repro, rather
 than assuming it has the same cost as the older stack-free profile.
 
 These signals do **not** establish a particular driver, device or process as the
@@ -174,14 +175,46 @@ syscall tracing and full file-operation tracing remain disabled. If the
 trace shows no scheduling/interrupt/storage explanation, reproduce with a
 targeted WPR device/input or GPU profile rather than enabling everything continuously.
 
-When a grouped incident is detected, a dedicated worker requests rundown and flushes
-the ring to a companion `stall_<UTC>.etl`, without stopping the ring or waiting for the
-JSON post-window. This favors preserving the lead-up to the stall over ETW
+At first detection, a dedicated worker flushes the ring to `stall_<UTC>.etl`,
+without waiting for 250 ms incident grouping, rundown, or the JSON post-window.
+This favors preserving the lead-up to the stall over ETW
 post-history; JSON sampling still collects its usual post-window. Overlapping incidents can
 therefore include overlapping events. Stop/uncheck finishes queued captures before
 releasing ETW; an uneventful session creates no ETL. Normal exit also releases the
 session. The existing cooldown and 100-incident session limit apply to ETL snapshots
-too; many captures can consume several GiB and remain until manually deleted.
+too. Each recorder has a 1 GiB cumulative ETL output budget and reserves a full
+ring plus headers above a 512 MiB free-space floor before each flush. On refusal,
+JSON and Raw Input capture continue with an explicit ETW error. This is a
+per-recorder budget, not a global folder quota; old files are never auto-deleted.
+
+After capture, a bounded offline reader checks per-CPU CSwitch first/last
+timestamps against the incident interval and reports `etw.quality` in JSON and
+the viewer. Missing pre-stall bounds are explicit even when ETW reports zero
+losses. Bounds are not continuous coverage or causal proof; idle CPUs may not
+switch. Scanning is limited to five seconds/two million events and reports
+partial/error states and elapsed time. It runs on the export worker, after
+the primary trace is safe, but can contend for the Python GIL.
+
+### Independent Raw Input context
+
+Stall recording also starts a dedicated message-only-window Raw Input mouse
+receiver, without requiring elevation. It records bounded 50 ms packet,
+movement, button and wheel counts, per-session device pseudonyms, receipt bounds,
+message ages, native receiver thread ID and retention/error metadata in
+`raw_input`. No device paths, serial numbers, coordinates, button identities or
+keyboard input are exported. The viewer displays this separately from hook/UI
+timings; ordinary timing bins now separate movement, click and scroll events.
+The export preserves the initial pre-stall snapshot when later collection would
+evict it, replaces overlapping bins rather than adding them, and marks missing
+coverage explicitly. Per-bin device detail retains the two busiest devices;
+aggregate packet counts remain exact and omitted device packets are reported.
+
+Raw Input is a second **user-mode receipt stream**, not a hardware timestamp or
+HID/USB/Bluetooth trace. It shares this process and Python GIL with the hook and
+can also be delayed. Compare per-device activity, message ages, hook delivery
+and ETW scheduling together; neither an empty bin nor matching gaps alone
+proves device failure. Registration failure leaves existing diagnostics enabled
+and is explicit in the recorded status/error.
 
 **ETL contains more information than JSON:** system-wide process/image events can
 include executable paths, command lines, security identifiers and system configuration.

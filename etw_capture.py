@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -75,14 +76,16 @@ class EnableTraceParameters(ctypes.Structure):
 # Process/thread/image identity, CSwitch/ReadyThread, DPC/ISR, disk start/end,
 # disk filename mappings and hard faults. No sampled profiling or verbose file I/O.
 ENABLE_FLAGS = 0x00002F77
-PROFILE = "wait-stacks-v2"
+PROFILE = "wait-stacks-v3"
 THREAD_GUID = Guid.parse("3d6fa8d1-fe05-11d0-9dda-00c04fd7ba7c")
 SYSTEM_TRACE_GUID = Guid.parse("9e814aad-3204-11d2-9a82-006008a86939")
 STACK_EVENTS = (("Thread/CSwitch", 36), ("Dispatcher/ReadyThread", 50))
 LOG_MODE = 0x02000400  # SYSTEM_LOGGER_MODE | BUFFERING_MODE
 SESSION_NAME = "MouseMonitorPro.StallTrace"
 BUFFER_KIB = 64
-BUFFER_COUNT = 1024
+BUFFER_COUNT = 2048
+TRACE_BUDGET_BYTES = 1024 * 1024 * 1024
+MIN_FREE_BYTES = 512 * 1024 * 1024
 
 _advapi = ctypes.WinDLL("advapi32", use_last_error=True)
 _advapi.StartTraceW.argtypes = [
@@ -321,6 +324,162 @@ def check(code):
         raise ctypes.WinError(code)
 
 
+class EventDescriptor(ctypes.Structure):
+    _fields_ = [("Id", wintypes.USHORT), ("Version", ctypes.c_ubyte),
+                ("Channel", ctypes.c_ubyte), ("Level", ctypes.c_ubyte),
+                ("Opcode", ctypes.c_ubyte), ("Task", wintypes.USHORT),
+                ("Keyword", ctypes.c_ulonglong)]
+
+
+class EventHeader(ctypes.Structure):
+    _fields_ = [("Size", wintypes.USHORT), ("HeaderType", wintypes.USHORT),
+                ("Flags", wintypes.USHORT), ("EventProperty", wintypes.USHORT),
+                ("ThreadId", wintypes.ULONG), ("ProcessId", wintypes.ULONG),
+                ("TimeStamp", ctypes.c_longlong), ("ProviderId", Guid),
+                ("EventDescriptor", EventDescriptor), ("ProcessorTime", ctypes.c_ulonglong),
+                ("ActivityId", Guid)]
+
+
+class EventRecord(ctypes.Structure):
+    _fields_ = [("EventHeader", EventHeader), ("BufferContext", ctypes.c_ubyte * 4),
+                ("ExtendedDataCount", wintypes.USHORT), ("UserDataLength", wintypes.USHORT),
+                ("ExtendedData", ctypes.c_void_p), ("UserData", ctypes.c_void_p),
+                ("UserContext", ctypes.c_void_p)]
+
+
+class TraceLogHeader(ctypes.Structure):
+    _fields_ = [(name, wintypes.ULONG) for name in
+                ("BufferSize", "Version", "ProviderVersion", "NumberOfProcessors")] + [
+                ("EndTime", ctypes.c_longlong)] + [
+                (name, wintypes.ULONG) for name in
+                ("TimerResolution", "MaximumFileSize", "LogFileMode", "BuffersWritten")] + [
+                ("Instance", ctypes.c_ubyte * 16), ("LoggerName", ctypes.c_void_p),
+                ("LogFileName", ctypes.c_void_p), ("TimeZone", ctypes.c_ubyte * 172),
+                ("BootTime", ctypes.c_longlong), ("PerfFreq", ctypes.c_longlong),
+                ("StartTime", ctypes.c_longlong), ("ReservedFlags", wintypes.ULONG),
+                ("BuffersLost", wintypes.ULONG)]
+
+
+class TraceLogFile(ctypes.Structure):
+    pass
+
+
+_EventCallback = ctypes.WINFUNCTYPE(None, ctypes.POINTER(EventRecord))
+_BufferCallback = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.POINTER(TraceLogFile))
+TraceLogFile._fields_ = [
+    ("LogFileName", wintypes.LPWSTR), ("LoggerName", wintypes.LPWSTR),
+    ("CurrentTime", ctypes.c_longlong), ("BuffersRead", wintypes.ULONG),
+    ("ProcessTraceMode", wintypes.ULONG), ("CurrentEvent", ctypes.c_ubyte * 88),
+    ("LogfileHeader", TraceLogHeader), ("BufferCallback", _BufferCallback),
+    ("BufferSize", wintypes.ULONG), ("Filled", wintypes.ULONG), ("EventsLost", wintypes.ULONG),
+    ("EventRecordCallback", _EventCallback), ("IsKernelTrace", wintypes.ULONG),
+    ("Context", ctypes.c_void_p)]
+_advapi.OpenTraceW.argtypes = [ctypes.POINTER(TraceLogFile)]
+_advapi.OpenTraceW.restype = ctypes.c_ulonglong
+_advapi.ProcessTrace.argtypes = [ctypes.POINTER(ctypes.c_ulonglong), wintypes.ULONG,
+                               ctypes.c_void_p, ctypes.c_void_p]
+_advapi.ProcessTrace.restype = wintypes.ULONG
+_advapi.CloseTrace.argtypes = [ctypes.c_ulonglong]
+_advapi.CloseTrace.restype = wintypes.ULONG
+
+
+def trace_quality(path, event_time, duration_ms, hook_tid=None, required_end_s=None):
+    """Bounded offline ETL scan. Event bounds are not proof of continuous coverage."""
+    frequency = clock_snapshot().get("qpc_frequency_hz")
+    if not frequency:
+        return {"status": "unavailable", "error": "Native QPC frequency unavailable"}
+    first = event_time - duration_ms / 1000
+    last = event_time if required_end_s is None else required_end_s
+    bounds = {}
+    hook = {"switch_ins_before_trigger": 0, "ready_events_before_trigger": 0}
+    count = 0
+    interrupted = False
+    callback_error = None
+    began = time.perf_counter()
+
+    @_EventCallback
+    def consume(pointer):
+        nonlocal count, interrupted, callback_error
+        try:
+            count += 1
+            if count > 2_000_000 or time.perf_counter() - began > 5:
+                interrupted = True
+                return
+            record = pointer.contents
+            header = record.EventHeader
+            if bytes(header.ProviderId) != bytes(THREAD_GUID):
+                return
+            opcode = header.EventDescriptor.Opcode
+            at = header.TimeStamp / frequency
+            if opcode == 36:
+                cpu = record.BufferContext[0]
+                if header.Flags & 0x200:  # EVENT_HEADER_FLAG_PROCESSOR_INDEX
+                    cpu |= record.BufferContext[1] << 8
+                span = bounds.setdefault(cpu, [at, at, 0])
+                span[0], span[1], span[2] = min(span[0], at), max(span[1], at), span[2] + 1
+            if hook_tid and at <= event_time and record.UserData and record.UserDataLength >= 4:
+                tid = ctypes.cast(record.UserData, ctypes.POINTER(wintypes.ULONG))[0]
+                if tid == hook_tid:
+                    if opcode == 36:
+                        hook["switch_ins_before_trigger"] += 1
+                    elif opcode == 50:
+                        hook["ready_events_before_trigger"] += 1
+        except (ValueError, TypeError, OSError) as error:
+            callback_error = type(error).__name__
+            interrupted = True
+
+    @_BufferCallback
+    def progress(_pointer):
+        nonlocal interrupted
+        interrupted = interrupted or time.perf_counter() - began > 5
+        return 0 if interrupted else 1
+
+    log = TraceLogFile()
+    log.LogFileName = os.path.abspath(path)
+    log.ProcessTraceMode = 0x10001000  # EVENT_RECORD | RAW_TIMESTAMP (native QPC).
+    log.EventRecordCallback = consume
+    log.BufferCallback = progress
+    handle = ctypes.c_ulonglong(_advapi.OpenTraceW(ctypes.byref(log)))
+    if handle.value == 0xffffffffffffffff:
+        return {"status": "unavailable", "error": str(ctypes.WinError(ctypes.get_last_error()))}
+    try:
+        if log.LogfileHeader.PerfFreq != frequency:
+            return {"status": "unavailable", "error": "ETL QPC frequency does not match this host"}
+        if log.LogfileHeader.ReservedFlags != 1:
+            return {"status": "unavailable", "error": "ETL timestamps are not QPC"}
+        code = _advapi.ProcessTrace(ctypes.byref(handle), 1, None, None)
+        if code not in (0, 1223):
+            check(code)
+        processors = log.LogfileHeader.NumberOfProcessors
+        # Older than the session start is not a retention failure, but remains
+        # insufficient evidence for the requested incident interval.
+        spans = [{"cpu": cpu, "first_switch_offset_ms": round((lo - event_time) * 1000, 3),
+                  "last_switch_offset_ms": round((hi - event_time) * 1000, 3),
+                  "switch_events": n, "bounds_cover_incident": lo <= first and hi >= last}
+                 for cpu, (lo, hi, n) in sorted(bounds.items())]
+        covering = sum(row["bounds_cover_incident"] for row in spans)
+        return {"status": "partial_scan" if interrupted or code == 1223 else "scanned",
+                "error": callback_error, "events_scanned": count,
+                "scan_duration_ms": round((time.perf_counter() - began) * 1000, 1),
+                "required_start_offset_ms": -duration_ms,
+                "required_end_offset_ms": round((last - event_time) * 1000, 3),
+                "processor_count": processors, "cpus_with_switches": len(spans),
+                "cpus_with_incident_bounds": covering, "per_cpu": spans,
+                "hook_thread": hook,
+                "incident_bounds": ("unknown_partial_scan" if interrupted or code == 1223 else
+                                    "all_cpu_bounds_cover" if processors > 0 and covering == processors
+                                    else "insufficient"),
+                "limitation": "Per-CPU first/last CSwitch bounds only; not continuous coverage or causality. "
+                              "Idle CPUs may have no switches. Zero ETW losses do not prove retained history. "
+                              "Partial scans leave incident coverage unknown."}
+    except OSError as error:
+        return {"status": "unavailable", "error": str(error)}
+    finally:
+        code = _advapi.CloseTrace(handle)
+        if code:
+            logging.error("ETL quality reader CloseTrace failed: %s", code)
+
+
 class LightEtwRecorder:
     """Own only our named session; never take over WPR or another app instance."""
 
@@ -332,6 +491,7 @@ class LightEtwRecorder:
         self.started = None
         self.stacks_enabled = False
         self.memory_bytes = BUFFER_KIB * BUFFER_COUNT * 1024
+        self.bytes_written = 0
 
     def _failed(self, operation, error):
         self.status = operation + "_failed"
@@ -375,10 +535,12 @@ class LightEtwRecorder:
                 "stack_walk_events": [name for name, _ in STACK_EVENTS],
                 "stack_walks_enabled": self.stacks_enabled,
                 "filename_mappings": True,
-                "rundown": "Process/thread/image/file identity requested before each flush",
+                "rundown": "Primary ring saved first; identity rundown saved in a separate companion ETL",
                 "clock": "QPC", "buffer_bytes": self.memory_bytes,
                 "session_start_perf_counter_s": self.started,
-                "history": "Memory ring; stacks and rundown shorten history. Duration is not guaranteed."}
+                "trace_budget_bytes": TRACE_BUDGET_BYTES, "bytes_written": self.bytes_written,
+                "history": "Memory ring; duration is not guaranteed. Zero losses do not prove retained prehistory.",
+                "input_providers": "No HID/USB/Bluetooth ETW providers; see independent Raw Input evidence"}
 
     def _capture_rundown(self):
         # TRACEHANDLE routes system-provider capture-state to our session only.
@@ -399,43 +561,62 @@ class LightEtwRecorder:
             if not self.handle.value or not self.stacks_enabled:
                 return report
             try:
-                # FLUSH accepts the destination for a buffering-mode session.
-                # Keep the session running so overlapping incidents retain history.
                 with profiling_privilege():
-                    buf = properties(os.path.abspath(path))
                     report["clock_anchor"] = clock_snapshot()
                     began = time.perf_counter()
-                    rundown_error = None
+                    primary = self._flush(path)
+                    report.update(primary, status="saved", error=None,
+                                  snapshot_begin_perf_counter_s=began,
+                                  snapshot_delay_ms=round((began - event_time) * 1000, 1))
+                    companion_path = os.path.splitext(path)[0] + ".identity.etl"
+                    rundown_began = time.perf_counter()
                     try:
+                        self._check_space(companion_path)
                         self._capture_rundown()
                         report["rundown_status"] = "requested"
+                        report["identity_trace"] = self._flush(companion_path)
                     except (OSError, pywintypes.error) as error:
-                        rundown_error = "ETW rundown failed: " + str(error)
-                        logging.error("%s", rundown_error)
+                        warning = "ETW identity companion failed: " + str(error)
+                        logging.error("%s", warning)
                         report.update(rundown_status="failed", rundown_error=str(error))
-                    flush_began = time.perf_counter()
-                    report["rundown_duration_ms"] = round((flush_began - began) * 1000, 1)
-                    check(_advapi.ControlTraceW(
-                        self.handle, None, ctypes.byref(buf.properties), 3))
-                finished = time.perf_counter()
-                size = os.path.getsize(path)
-                if size == 0:
-                    raise OSError("ETW flush produced an empty trace")
-                p = buf.properties
-                report.update(status="saved_with_warnings" if rundown_error else "saved",
-                              error=rundown_error, file=os.path.basename(path),
-                              size_bytes=size, snapshot_begin_perf_counter_s=began,
-                              flush_begin_perf_counter_s=flush_began,
-                              snapshot_end_perf_counter_s=finished,
-                              snapshot_delay_ms=round((began - event_time) * 1000, 1),
-                              events_lost=p.EventsLost, log_buffers_lost=p.LogBuffersLost,
-                              buffers_written=p.BuffersWritten,
-                              buffer_bytes=p.BufferSize * p.NumberOfBuffers * 1024)
-                self.status, self.error = "recording", rundown_error
+                        report.update(status="saved_with_warnings", error=warning)
+                    report["rundown_duration_ms"] = round((time.perf_counter() - rundown_began) * 1000, 1)
+                report.update(snapshot_end_perf_counter_s=time.perf_counter(),
+                              bytes_written=self.bytes_written)
+                self.status, self.error = "recording", report["error"]
             except (OSError, pywintypes.error) as error:
                 self._failed("snapshot", error)
                 report.update(status=self.status, error=self.error)
             return report
+
+    def _check_space(self, path):
+        # Reserve one full ring plus a buffer for ETL headers and flush-time events.
+        reservation = self.memory_bytes + 4 * 1024 * 1024
+        if self.bytes_written + reservation > TRACE_BUDGET_BYTES:
+            raise OSError("ETW session disk budget reached; JSON and Raw Input capture continue")
+        if shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free < MIN_FREE_BYTES + reservation:
+            raise OSError("Insufficient free disk space for ETW; JSON and Raw Input capture continue")
+        if os.path.exists(path):
+            raise OSError("Refusing to overwrite an existing ETL")
+
+    def _flush(self, path):
+        self._check_space(path)
+        buf = properties(os.path.abspath(path))
+        began = time.perf_counter()
+        try:
+            check(_advapi.ControlTraceW(self.handle, None, ctypes.byref(buf.properties), 3))
+        finally:
+            if os.path.isfile(path):
+                self.bytes_written += os.path.getsize(path)
+        size = os.path.getsize(path)
+        if not size:
+            raise OSError("ETW flush produced an empty trace")
+        p = buf.properties
+        return {"file": os.path.basename(path), "size_bytes": size,
+                "flush_begin_perf_counter_s": began, "flush_end_perf_counter_s": time.perf_counter(),
+                "events_lost": p.EventsLost, "log_buffers_lost": p.LogBuffersLost,
+                "buffers_written": p.BuffersWritten,
+                "buffer_bytes": p.BufferSize * p.NumberOfBuffers * 1024}
 
     def _stop_owned_session(self):
         if not self.handle.value:
